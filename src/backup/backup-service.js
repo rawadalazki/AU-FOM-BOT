@@ -623,6 +623,39 @@ class BackupService {
     }
 
     logger.info(`[Backup] Automatic backups ENABLED (interval: ${intervalHours}h, retention: ${MAX_BACKUPS})`);
+
+    // ── Overdue check (critical for platforms like Render that kill timers on sleep) ──
+    // On every server start, check if a backup is overdue and run it immediately.
+    const lastBackupStr = await dbHelper.getSystemSetting('last_auto_backup_at', null);
+    const now = Date.now();
+    const intervalMs = intervalHours * 60 * 60 * 1000;
+
+    if (lastBackupStr) {
+      const lastBackupMs = new Date(lastBackupStr).getTime();
+      const elapsed = now - lastBackupMs;
+
+      if (elapsed >= intervalMs) {
+        logger.info(`[Backup] Backup is OVERDUE (last: ${new Date(lastBackupMs).toISOString()}, elapsed: ${Math.round(elapsed / 3600000)}h, interval: ${intervalHours}h). Running NOW.`);
+        try {
+          await this.createBackup('scheduler');
+          await dbHelper.setSystemSetting('last_auto_backup_at', new Date().toISOString());
+        } catch (err) {
+          logger.error({ err }, '[Backup] Overdue backup failed');
+        }
+      } else {
+        logger.info(`[Backup] Last backup was ${Math.round(elapsed / 60000)} minutes ago. Not yet overdue.`);
+      }
+    } else {
+      // No backup has ever been taken — run one now
+      logger.info('[Backup] No previous automatic backup found. Running first backup NOW.');
+      try {
+        await this.createBackup('scheduler');
+        await dbHelper.setSystemSetting('last_auto_backup_at', new Date().toISOString());
+      } catch (err) {
+        logger.error({ err }, '[Backup] First automatic backup failed');
+      }
+    }
+
     await this._scheduleNext(intervalHours);
   }
 
@@ -684,7 +717,10 @@ class BackupService {
 
     this._timerId = setTimeout(async () => {
       try {
-        await this.createBackup('scheduler');
+        const result = await this.createBackup('scheduler');
+        if (result.success) {
+          await dbHelper.setSystemSetting('last_auto_backup_at', new Date().toISOString());
+        }
       } catch (err) {
         logger.error({ err }, '[Backup] Scheduled backup failed unexpectedly');
       }
