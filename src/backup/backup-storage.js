@@ -39,6 +39,7 @@ function init() {
     s3Client = new S3Client({
       region,
       endpoint,
+      requestChecksumCalculation: 'WHEN_REQUIRED',
       credentials: {
         accessKeyId: accessKey,
         secretAccessKey: secretKey

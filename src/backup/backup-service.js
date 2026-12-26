@@ -9,19 +9,15 @@
  *   - Enforce retention policy (keep latest 5)
  *   - Schedule automatic backups every 24 hours
  *
- * Note: This service uses PostgreSQL COPY for data extraction. It does NOT
- * produce a full pg_dump-compatible SQL file for data. COPY only backs up data, 
- * not the database schema (tables, indexes, constraints, etc.).
- * 
- * To ensure completeness, the schema is backed up independently via pg_dump -s 
- * and schema recreation is guaranteed via database.js initDb() during restore.
+ * New archives contain batches of typed JSON records and a manifest.
+ * The optional pg_dump schema file is for reference only. Legacy archives use CSV.
  */
 
 'use strict';
 
 const logger = require('../../logger');
 const dbHelper = require('../../database');
-const { pool } = dbHelper;
+const { backupPool: pool } = dbHelper;
 const crypto = require('./backup-crypto');
 const compressor = require('./backup-compressor');
 const storage = require('./backup-storage');
@@ -32,7 +28,7 @@ const MAX_BACKUPS = 5;
  * Tables in FK-safe insertion order.
  * Restore inserts in this order; truncate reverses it.
  */
-const TABLE_ORDER = [
+const LEGACY_TABLES = [
   'faculties',
   'menus',
   'menu_files',
@@ -47,7 +43,54 @@ const TABLE_ORDER = [
   'admins'
 ];
 
+const TABLE_ORDER = [...LEGACY_TABLES, 'system_settings', 'runtime_error_logs', 'translations_cache', 'telegram_inbox'];
+const LOCK_ID = 13784612;
+
 class BackupService {
+  async _withLock(work) {
+    const client = await pool.connect();
+    let locked = false;
+    try {
+      locked = (await client.query('SELECT pg_try_advisory_lock($1) AS ok', [LOCK_ID])).rows[0].ok;
+      if (!locked) return { success: false, error: 'Backup operation in progress' };
+      return await work();
+    } finally {
+      let discard = false;
+      if (locked) {
+        try { await client.query('SELECT pg_advisory_unlock($1)', [LOCK_ID]); }
+        catch { discard = true; }
+      }
+      client.release(discard);
+    }
+  }
+
+  async createBackup(triggeredBy = 'scheduler') {
+    return this._withLock(async () => {
+      if (triggeredBy === 'scheduler') {
+        const last = await dbHelper.getSystemSetting('last_auto_backup_at');
+        const hours = Number(await dbHelper.getSystemSetting('backup_interval_hours', 24));
+        // Replicas share a schedule boundary, including the daily 03:00 UTC offset.
+        const period = hours * 3600000;
+        const offset = hours === 24 ? 10800000 : 0;
+        const boundary = Math.floor((Date.now() - offset) / period) * period + offset;
+        if (!period || (last && Date.parse(last) >= boundary)) {
+          return { success: true, skipped: true };
+        }
+      }
+      const result = await this._createBackup(triggeredBy);
+      if (triggeredBy === 'scheduler' && result.success) {
+        if (!await dbHelper.setSystemSetting('last_auto_backup_at', new Date().toISOString())) {
+          logger.warn('Backup uploaded but the scheduler timestamp could not be saved');
+        }
+      }
+      return result;
+    });
+  }
+
+  async restoreBackup(key) {
+    return this._withLock(() => this._restoreBackup(key));
+  }
+
   constructor() {
     this._timerId = null;
     this._isRunning = false;
@@ -60,7 +103,7 @@ class BackupService {
    * @param {string} [triggeredBy='scheduler'] — Who initiated the backup
    * @returns {Promise<{success: boolean, key?: string, error?: string}>}
    */
-  async createBackup(triggeredBy = 'scheduler') {
+  async _createBackup(triggeredBy) {
     if (this._isRunning) {
       logger.warn('[Backup] A backup operation is already in progress, skipping');
       return { success: false, error: 'Backup already in progress' };
@@ -82,12 +125,8 @@ class BackupService {
 
       logger.info({ triggeredBy }, '[Backup] Starting backup...');
 
-      // Step 1: Dump all tables
-      const dataMap = await this._dumpDatabase();
-
-      // Step 2: Compress
-      const compressed = await compressor.compress(dataMap);
-      logger.info({ originalFiles: Object.keys(dataMap).length, compressedSize: compressed.length }, '[Backup] Compressed');
+      // Only a batch of raw rows and the compressed archive are retained during export.
+      const compressed = await compressor.compress(this._dumpDatabase());
 
       // Step 3: Encrypt
       const encrypted = crypto.encrypt(compressed, encryptionKey);
@@ -123,141 +162,57 @@ class BackupService {
     }
   }
 
-  /**
-   * Dump all tables into a data map using COPY TO STDOUT (CSV format).
-   * Also includes a schema-only dump via pg_dump.
-   * @returns {Promise<Object<string, Buffer>>}
-   */
-  async _dumpDatabase() {
-    const dataMap = {};
-    const manifest = {
-      version: '1.0.0',
-      created_at: new Date().toISOString(),
-      tables: []
-    };
-
+  async *_dumpDatabase() {
+    const manifest = { version: '2.0.0', created_at: new Date().toISOString(), tables: [] };
     // 1. Export schema using pg_dump (schema-only)
     try {
-      const { exec } = require('node:child_process');
+      const { execFile } = require('node:child_process');
       const util = require('node:util');
-      const execPromise = util.promisify(exec);
+      const execPromise = util.promisify(execFile);
       
       if (process.env.DATABASE_URL) {
-        const { stdout } = await execPromise(`pg_dump -s ${process.env.DATABASE_URL}`);
-        dataMap['schema.sql'] = Buffer.from(stdout, 'utf8');
+        const target = new URL(pool.options.connectionString);
+        const password = decodeURIComponent(target.password);
+        target.password = '';
+        if (target.searchParams.get('sslmode') === 'verify-full' && !target.searchParams.has('sslrootcert')) {
+          target.searchParams.set('sslrootcert', 'system');
+        }
+        const { stdout } = await execPromise('pg_dump', ['-s', '--no-password', target.toString()], {
+          windowsHide: true, env: { ...process.env, PGPASSWORD: password }, timeout: 60000
+        });
+        yield ['schema.sql', Buffer.from(stdout)];
         logger.info('[Backup] Exported database schema via pg_dump');
       }
     } catch (err) {
-      logger.warn({ err }, '[Backup] Failed to export schema via pg_dump, continuing with data only');
+      logger.warn('[Backup] pg_dump unavailable, using table metadata');
     }
 
-    // 2. Export data via COPY
     const client = await pool.connect();
     try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
       for (const table of TABLE_ORDER) {
-        try {
-          // Check if table exists
-          const { rows: exists } = await client.query(
-            `SELECT to_regclass($1) AS oid`, [`public.${table}`]
-          );
-          if (!exists[0] || !exists[0].oid) {
-            logger.info({ table }, '[Backup] Table does not exist, skipping');
-            continue;
-          }
-
-          // Get row count for manifest
-          const { rows: countResult } = await client.query(`SELECT COUNT(*) AS cnt FROM "${table}"`);
-          const rowCount = parseInt(countResult[0].cnt, 10);
-
-          if (rowCount === 0) {
-            manifest.tables.push({ name: table, rows: 0, hasData: false });
-            continue;
-          }
-
-          // Dump table using fallback or COPY
-          const csvData = await this._copyToBuffer(client, table);
-
-          dataMap[`${table}.csv`] = csvData;
-          manifest.tables.push({ name: table, rows: rowCount, hasData: true });
-
-          logger.info({ table, rows: rowCount, csvSize: csvData.length }, '[Backup] Dumped table');
-        } catch (tableErr) {
-          logger.warn({ err: tableErr, table }, '[Backup] Failed to dump table, skipping');
-          manifest.tables.push({ name: table, rows: 0, hasData: false, error: tableErr.message });
+        const { fields } = await client.query(`SELECT * FROM "${table}" LIMIT 0`);
+        const meta = { name: table, columns: fields.map(f => f.name), rows: 0, parts: 0 };
+        await client.query(`DECLARE backup_rows CURSOR FOR SELECT row_to_json(t)::text AS line FROM "${table}" t`);
+        for (;;) {
+          const { rows } = await client.query('FETCH 250 FROM backup_rows');
+          if (!rows.length) break;
+          const part = '[' + rows.map(row => row.line).join(',') + ']';
+          yield [table + '.' + meta.parts++ + '.json', Buffer.from(part)];
+          meta.rows += rows.length;
         }
+        await client.query('CLOSE backup_rows');
+        manifest.tables.push(meta);
       }
+      await client.query('COMMIT');
+      yield ['manifest.json', Buffer.from(JSON.stringify(manifest))];
     } finally {
+      if (manifest.tables.length !== TABLE_ORDER.length) await client.query('ROLLBACK').catch(() => {});
       client.release();
     }
-
-    dataMap['manifest.json'] = Buffer.from(JSON.stringify(manifest, null, 2), 'utf8');
-    return dataMap;
   }
 
-  /**
-   * Stream table data to a buffer.
-   * Since the native pg driver doesn't handle COPY TO STDOUT without pg-copy-streams,
-   * we use the SELECT-based JSON/CSV dump which is safe and reliable.
-   */
-  async _copyToBuffer(client, table) {
-    return await this._selectToCsv(client, table);
-  }
-
-  /**
-   * Fallback dump method: SELECT all rows and serialize as CSV.
-   * This works with any PostgreSQL driver without COPY protocol support.
-   */
-  async _selectToCsv(client, table) {
-    const { rows, fields } = await client.query(`SELECT * FROM "${table}"`);
-
-    if (!fields || fields.length === 0) {
-      return Buffer.from('', 'utf8');
-    }
-
-    const columns = fields.map(f => f.name);
-
-    // Build CSV
-    const lines = [];
-
-    // Header
-    lines.push(columns.map(c => this._csvEscape(c)).join(','));
-
-    // Rows
-    for (const row of rows) {
-      const values = columns.map(col => {
-        const val = row[col];
-        if (val === null || val === undefined) return '';
-        if (val instanceof Date) return val.toISOString();
-        if (typeof val === 'object') return this._csvEscape(JSON.stringify(val));
-        return this._csvEscape(String(val));
-      });
-      lines.push(values.join(','));
-    }
-
-    return Buffer.from(lines.join('\n') + '\n', 'utf8');
-  }
-
-  /**
-   * Escape a value for CSV format.
-   */
-  _csvEscape(value) {
-    if (value === '' || value === null || value === undefined) return '';
-    const str = String(value);
-    // If the value contains commas, quotes, or newlines, wrap in quotes
-    if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
-      return '"' + str.replace(/"/g, '""') + '"';
-    }
-    return str;
-  }
-
-  // ─── RESTORE BACKUP ──────────────────────────────────────────
-
-  /**
-   * Restore from a specific backup.
-   * @param {string} backupKey — The R2 object key of the backup to restore
-   * @returns {Promise<{success: boolean, tablesRestored?: string[], error?: string}>}
-   */
-  async restoreBackup(backupKey) {
+  async _restoreBackup(backupKey) {
     if (this._isRunning) {
       return { success: false, error: 'A backup operation is already in progress' };
     }
@@ -310,60 +265,69 @@ class BackupService {
    * Restore all tables from the backup data within a transaction.
    */
   async _restoreDatabase(dataMap, manifest) {
-    const dbHelper = require('../../database');
-    
-    // Step 1: Ensure database schema is recreated independently before importing data
-    // Since COPY only backs up data, we must guarantee tables exist.
-    logger.info('[Backup] Recreating database schema via initDb()...');
-    await dbHelper.initDb();
-
+    const legacy = manifest.version === '1.0.0';
+    if (!legacy && manifest.version !== '2.0.0') throw new Error('Unsupported backup version');
+    const tablesRestored = legacy ? LEGACY_TABLES : TABLE_ORDER;
+    if (!Array.isArray(manifest.tables) || manifest.tables.length !== tablesRestored.length) throw new Error('Incomplete manifest');
+    const entries = new Map(manifest.tables.map(t => [t.name, t]));
+    for (const table of tablesRestored) {
+      const t = entries.get(table);
+      if (!t || t.error || !Number.isSafeInteger(t.rows) || t.rows < 0) throw new Error('Invalid entry: ' + table);
+      if (legacy) {
+        if (t.hasData !== (t.rows > 0) || (t.rows && !dataMap[table + '.csv'])) throw new Error('Incomplete CSV: ' + table);
+      } else {
+        if (t.parts !== Math.ceil(t.rows / 250)) throw new Error('Invalid batch count: ' + table);
+        for (let i = 0; i < t.parts; i++) {
+          if (!dataMap[table + '.' + i + '.json']) throw new Error('Missing batch: ' + table);
+        }
+      }
+    }
     const client = await pool.connect();
-    const tablesRestored = [];
-
     try {
       await client.query('BEGIN');
-
-      // Disable FK checks during restore
-      await client.query('SET session_replication_role = replica');
-
-      // Truncate all tables (reverse order for FK safety, but we disabled FKs anyway)
-      const reverseTables = [...TABLE_ORDER].reverse();
-      for (const table of reverseTables) {
-        try {
-          const { rows: exists } = await client.query(
-            `SELECT to_regclass($1) AS oid`, [`public.${table}`]
-          );
-          if (exists[0] && exists[0].oid) {
-            await client.query(`TRUNCATE TABLE "${table}" CASCADE`);
+      // Validate types and counts in temporary tables before replacing any live data.
+      for (const table of tablesRestored) {
+        const t = entries.get(table);
+        const stage = 'stage_' + table;
+        await client.query(`CREATE TEMP TABLE "${stage}" (LIKE "${table}" INCLUDING DEFAULTS) ON COMMIT DROP`);
+        if (legacy && t.rows) {
+          await this._restoreTableFromCsv(client, stage, dataMap[table + '.csv'].toString('utf8'));
+        } else if (!legacy) {
+          const { fields } = await client.query(`SELECT * FROM "${table}" LIMIT 0`);
+          const columns = [...t.columns];
+          // Pre-parallel inbox archives did not record transient worker ownership.
+          if (table === 'telegram_inbox' && !columns.includes('lease_id')) columns.push('lease_id');
+          if (JSON.stringify(fields.map(f => f.name).sort()) !== JSON.stringify(columns.sort())) {
+            throw new Error('Incompatible schema: ' + table);
           }
-        } catch (e) {
-          logger.warn({ table, err: e }, '[Backup] Could not truncate table');
+          for (let i = 0; i < t.parts; i++) {
+            const json = dataMap[table + '.' + i + '.json'].toString('utf8');
+            await client.query(`INSERT INTO "${stage}" SELECT * FROM json_populate_recordset(NULL::"${table}", $1::json)`, [json]);
+          }
         }
+        const { rows } = await client.query(`SELECT count(*) AS n FROM "${stage}"`);
+        if (Number(rows[0].n) !== t.rows) throw new Error('Row count mismatch: ' + table);
       }
-
-      // Insert data for each table from manifest
-      for (const tableInfo of manifest.tables) {
-        if (!tableInfo.hasData) continue;
-
-        const csvKey = `${tableInfo.name}.csv`;
-        if (!dataMap[csvKey]) {
-          logger.warn({ table: tableInfo.name }, '[Backup] CSV data missing for table, skipping');
-          continue;
-        }
-
-        const csvData = dataMap[csvKey].toString('utf8');
-        const insertCount = await this._restoreTableFromCsv(client, tableInfo.name, csvData);
-        tablesRestored.push(tableInfo.name);
-        logger.info({ table: tableInfo.name, rows: insertCount }, '[Backup] Restored table');
+      await client.query('LOCK TABLE telegram_inbox IN ACCESS EXCLUSIVE MODE');
+      if ((await client.query('SELECT 1 FROM telegram_inbox WHERE payload IS NOT NULL LIMIT 1')).rows.length) {
+        throw new Error('Drain pending Telegram updates before restoring');
       }
-
-      // Re-enable FK checks
-      await client.query('SET session_replication_role = DEFAULT');
-
-      // Reset sequences for SERIAL columns
+      // Old archives predate the inbox. Preserve receipts for retained faculties.
+      if (legacy) await client.query('CREATE TEMP TABLE stage_telegram_inbox (LIKE telegram_inbox) ON COMMIT DROP');
+      await client.query("UPDATE stage_telegram_inbox SET lease_id=NULL, attempts=GREATEST(0,attempts-1), available_at=now() WHERE lease_id IS NOT NULL");
+      await client.query(`DELETE FROM stage_telegram_inbox s USING telegram_inbox i
+        WHERE i.faculty_id=s.faculty_id AND i.update_id=s.update_id`);
+      await client.query(`INSERT INTO stage_telegram_inbox SELECT i.* FROM telegram_inbox i
+        JOIN stage_faculties f ON f.id=i.faculty_id`);
+      const targets = legacy ? [...tablesRestored, 'telegram_inbox'] : tablesRestored;
+      await client.query('TRUNCATE ' + targets.join(', ') + ' RESTART IDENTITY');
+      for (const table of tablesRestored) {
+        await client.query(`INSERT INTO "${table}" SELECT * FROM "stage_${table}"`);
+      }
+      if (legacy) await client.query('INSERT INTO telegram_inbox SELECT i.* FROM stage_telegram_inbox i JOIN faculties f ON f.id=i.faculty_id');
       await this._resetSequences(client, tablesRestored);
-
       await client.query('COMMIT');
+      require('../../translation-service').memoryCache.clear();
 
       // Clear all caches
       try {
@@ -392,17 +356,18 @@ class BackupService {
     if (lines.length < 2) return 0; // Header only or empty
 
     const headers = lines[0];
+    if (headers.some(h => !/^[a-z_][a-z0-9_]*$/.test(h))) throw new Error('Invalid CSV headers');
     const columnList = headers.map(h => `"${h}"`).join(', ');
     let insertCount = 0;
 
     for (let i = 1; i < lines.length; i++) {
       const values = lines[i];
       if (values.length !== headers.length) {
-        logger.warn({ table, line: i, expected: headers.length, got: values.length }, '[Backup] CSV column mismatch, skipping row');
-        continue;
+        throw new Error('CSV column count mismatch: ' + table);
       }
 
       const placeholders = values.map((_, idx) => `$${idx + 1}`).join(', ');
+      // V1 did not distinguish NULL from empty text. Preserve its previous interpretation.
       const params = values.map(v => v === '' ? null : v);
 
       try {
@@ -412,8 +377,7 @@ class BackupService {
         );
         insertCount++;
       } catch (insertErr) {
-        // Log but continue — some rows may have issues
-        logger.warn({ table, line: i, err: insertErr.message }, '[Backup] Failed to insert row');
+        throw insertErr;
       }
     }
 
@@ -481,6 +445,7 @@ class BackupService {
       }
     }
 
+    if (inQuotes) throw new Error('Unterminated quoted CSV value');
     // Handle last field/line
     if (field !== '' || current.length > 0) {
       current.push(field);
@@ -510,11 +475,11 @@ class BackupService {
 
         for (const { column_name, seq } of seqInfo) {
           if (seq) {
-            await client.query(`SELECT setval('${seq}', COALESCE((SELECT MAX("${column_name}") FROM "${table}"), 0) + 1, false)`);
+            await client.query(`SELECT setval($1::regclass, COALESCE((SELECT MAX("${column_name}") FROM "${table}"), 0) + 1, false)`, [seq]);
           }
         }
       } catch (e) {
-        logger.warn({ table, err: e }, '[Backup] Could not reset sequence');
+        throw e;
       }
     }
   }
@@ -637,8 +602,8 @@ class BackupService {
       if (elapsed >= intervalMs) {
         logger.info(`[Backup] Backup is OVERDUE (last: ${new Date(lastBackupMs).toISOString()}, elapsed: ${Math.round(elapsed / 3600000)}h, interval: ${intervalHours}h). Running NOW.`);
         try {
-          await this.createBackup('scheduler');
-          await dbHelper.setSystemSetting('last_auto_backup_at', new Date().toISOString());
+
+        await this.createBackup('scheduler');
         } catch (err) {
           logger.error({ err }, '[Backup] Overdue backup failed');
         }
@@ -649,8 +614,8 @@ class BackupService {
       // No backup has ever been taken — run one now
       logger.info('[Backup] No previous automatic backup found. Running first backup NOW.');
       try {
+
         await this.createBackup('scheduler');
-        await dbHelper.setSystemSetting('last_auto_backup_at', new Date().toISOString());
       } catch (err) {
         logger.error({ err }, '[Backup] First automatic backup failed');
       }
@@ -718,9 +683,7 @@ class BackupService {
     this._timerId = setTimeout(async () => {
       try {
         const result = await this.createBackup('scheduler');
-        if (result.success) {
-          await dbHelper.setSystemSetting('last_auto_backup_at', new Date().toISOString());
-        }
+        if (!result.success) logger.warn({ error: result.error }, 'Scheduled backup skipped or failed');
       } catch (err) {
         logger.error({ err }, '[Backup] Scheduled backup failed unexpectedly');
       }

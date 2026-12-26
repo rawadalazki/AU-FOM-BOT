@@ -26,11 +26,11 @@ const zlib = require('node:zlib');
  * @returns {Promise<Buffer>} — The compressed archive
  */
 async function compress(dataMap) {
-  const entries = Object.entries(dataMap);
+  const entries = dataMap[Symbol.asyncIterator] ? dataMap : Object.entries(dataMap);
   const header = [];
   const compressedParts = [];
 
-  for (const [name, data] of entries) {
+  for await (const [name, data] of entries) {
     const compressed = await deflate(data);
     header.push({
       name,
@@ -66,18 +66,21 @@ async function decompress(archive) {
   const headerJson = archive.subarray(4, 4 + headerLen);
   const header = JSON.parse(headerJson.toString('utf8'));
 
-  const dataMap = {};
+  const dataMap = Object.create(null);
   let offset = 4 + headerLen;
 
   for (const entry of header) {
+    if (entry.name in dataMap || !Number.isSafeInteger(entry.compressedSize) || entry.compressedSize < 0) throw new Error('Invalid archive index');
     if (offset + entry.compressedSize > archive.length) {
       throw new Error(`[Backup Compressor] Archive data truncated for entry: ${entry.name}`);
     }
     const compressedChunk = archive.subarray(offset, offset + entry.compressedSize);
     dataMap[entry.name] = await inflate(compressedChunk);
+    if (dataMap[entry.name].length !== entry.originalSize) throw new Error('Invalid archive size');
     offset += entry.compressedSize;
   }
 
+  if (offset !== archive.length) throw new Error('Trailing archive bytes');
   return dataMap;
 }
 
