@@ -30,30 +30,16 @@ async function rateLimit(req, res) {
 
   try {
     if (cache.isActive()) {
-      // Redis is active, use it for distributed rate limiting
-      const current = await cache.get(redisKey);
-      
-      if (!current) {
-        // First request in window
-        await cache.set(redisKey, { count: 1 }, WINDOW_MS / 1000);
-        return true;
-      }
-
-      if (current.count >= MAX_REQUESTS_PER_WINDOW) {
-        logger.warn({ ip, limit: MAX_REQUESTS_PER_WINDOW }, 'Rate limit exceeded (Redis)');
+      try {
+        const count = await cache.incrementWindow(redisKey, WINDOW_MS);
+        if (count <= MAX_REQUESTS_PER_WINDOW) return true;
         send429(res);
         return false;
+      } catch (err) {
+        logger.warn({ err }, 'Using local rate limit');
       }
-
-      // Increment count (In a real scenario with Redis, INCR is better, but this matches our cache API)
-      current.count += 1;
-      
-      // We don't want to reset TTL, so we just set it again.
-      // A pure Redis INCR would be better, but we are using the abstraction.
-      // This is slightly racy in high concurrency but sufficient for simple limiting.
-      await cache.set(redisKey, current, WINDOW_MS / 1000);
-      return true;
-    } else {
+    }
+    {
       // In-memory fallback
       let record = memoryStore.get(ip);
       

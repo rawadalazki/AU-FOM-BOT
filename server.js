@@ -14,9 +14,9 @@ const rateLimiter = require('./rate-limiter');
 const backup = require('./backup');
 const auth = require('./auth');
 const bcrypt = require('bcryptjs');
-const { reportRuntimeError, recoverUnsentReports, initReporterDB } = require('./error-reporter');
+const { reportRuntimeError, recoverUnsentReports, flushPendingNotifications, initReporterDB } = require('./error-reporter');
 
-process.on('uncaughtException', async (err) => {
+if (require.main === module) process.on('uncaughtException', async (err) => {
   console.error('UNCAUGHT EXCEPTION:', err);
   try {
     const isFatal = true; // All uncaught exceptions are fatal by default in Node
@@ -36,7 +36,7 @@ process.on('uncaughtException', async (err) => {
   process.exit(1);
 });
 
-process.on('unhandledRejection', async (reason, promise) => {
+if (require.main === module) process.on('unhandledRejection', async (reason, promise) => {
   console.error('UNHANDLED REJECTION:', reason);
   try {
     await reportRuntimeError({
@@ -73,6 +73,7 @@ const MIME_TYPES = {
 function sendJson(res, statusCode, data) {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json',
+    'Cache-Control': 'private, no-store',
     'Access-Control-Allow-Origin': '*'
   });
   res.end(JSON.stringify(data));
@@ -95,7 +96,8 @@ function parseJson(req) {
 /**
  * Async multipart parser that saves files to temp dir instead of S3.
  */
-async function parseMultipart(req) {
+const { pipeline } = require('node:stream/promises');
+async function parseMultipart(req, tmpFiles) {
   return new Promise((resolve, reject) => {
     let bb;
     try {
@@ -105,7 +107,7 @@ async function parseMultipart(req) {
     }
 
     const fields = {};
-    const files = {};
+    const files = Object.create(null);
     const writePromises = [];
 
     bb.on('file', (name, file, info) => {
@@ -116,47 +118,38 @@ async function parseMultipart(req) {
       }
       
       const tmpPath = path.join(os.tmpdir(), `fombot_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${filename}`);
+      tmpFiles.push(tmpPath);
       const ws = fs.createWriteStream(tmpPath);
-      let fileSize = 0;
-      
-      file.on('data', (chunk) => { fileSize += chunk.length; });
-      
-      const p = new Promise((res, rej) => {
-        file.pipe(ws);
-        ws.on('finish', () => {
-          files[name] = { name: filename, tmpPath, mimeType: mimeType || 'application/octet-stream', size: fileSize };
-          res();
-        });
-        ws.on('error', rej);
+      const write = pipeline(file, ws).then(() => {
+        files[name] = { name: filename, tmpPath, mimeType: mimeType || 'application/octet-stream', size: ws.bytesWritten };
       });
-      
-      writePromises.push(p);
+      write.catch(error => bb.destroy(error));
+      writePromises.push(write);
     });
 
     bb.on('field', (name, val) => {
       fields[name] = val;
     });
 
+    let parseError;
+    bb.on('error', error => { parseError = error; });
+    req.on('aborted', () => bb.destroy(new Error('Upload interrupted')));
     bb.on('close', async () => {
-      try {
-        await Promise.all(writePromises);
-        resolve({ fields, files });
-      } catch (e) {
-        reject(e);
-      }
+      const results = await Promise.allSettled(writePromises);
+      const failed = results.find(result => result.status === 'rejected');
+      if (parseError || failed) return reject(parseError || failed.reason);
+      resolve({ fields, files });
     });
-
-    bb.on('error', reject);
     req.pipe(bb);
   });
 }
 
 /** Helper to clean up temp files after upload */
-function cleanupTempFile(tmpPath) {
-  if (tmpPath) {
-    fs.unlink(tmpPath, (err) => {
-      if (err && err.code !== 'ENOENT') logger.warn({ err, tmpPath }, 'Failed to cleanup temp file');
-    });
+async function cleanupTempFile(tmpPath) {
+  if (!tmpPath) return;
+  try { await fs.promises.unlink(tmpPath); }
+  catch (err) {
+    if (err.code !== 'ENOENT') logger.warn({ err, tmpPath }, 'Failed to cleanup temp file');
   }
 }
 
@@ -219,11 +212,10 @@ const server = http.createServer(async (req, res) => {
       if (cache.isActive() && !(await cache.ping())) {
         return sendJson(res, 503, { status: 'error', component: 'redis' });
       }
-      // Assuming S3 client initialized if storage module is loaded
       return sendJson(res, 200, { status: 'ok', timestamp: new Date().toISOString() });
     } catch (err) {
       logger.error({ reqId, err }, 'Readiness probe failed');
-      return sendJson(res, 503, { status: 'error', error: err.message });
+      return sendJson(res, 503, { status: 'error', component: 'postgres' });
     }
   }
 
@@ -248,21 +240,12 @@ const server = http.createServer(async (req, res) => {
       
       const update = await parseJson(req);
       
-      // Independent Monitoring Layer
-      const monitor = require('./src/monitoring/monitor');
-      monitor.onIncomingUpdate(facultyId, update).catch(err => {
-        logger.error({ reqId, facultyId, err }, `Monitor update error`);
-      });
-      
-      // Handle asynchronously — always return 200 to Telegram immediately
-      botManager.handleWebhookUpdate(facultyId, update, reqId).catch(err => {
-        logger.error({ reqId, facultyId, err }, `Webhook update error`);
-      });
-      
+      if (!Number.isSafeInteger(update.update_id)) return sendJson(res, 400, { error: 'Invalid update' });
+      await inbox.enqueue(facultyId, update);
       return sendJson(res, 200, { ok: true });
     } catch (err) {
-      logger.error({ reqId, facultyId, err }, `Webhook parse error`);
-      return sendJson(res, 200, { ok: true });
+      logger.error({ reqId, facultyId, err }, 'Webhook persistence error');
+      return sendJson(res, 503, { ok: false });
     }
   }
 
@@ -829,13 +812,18 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET') {
       try {
         const faculties = await dbHelper.getFaculties();
-        // Inject bot status
-        for (const fac of faculties) {
-          const botStatus = await botManager.getBotStatus(fac.id);
-          fac.bot_status = botStatus.status;
-          if (botStatus.username) fac.bot_username = botStatus.username;
-          if (botStatus.error) fac.bot_error = botStatus.error;
-        }
+        // Keep the original display order and bound concurrent Telegram requests.
+        let next = 0;
+        const worker = async () => {
+          while (next < faculties.length) {
+            const fac = faculties[next++];
+            const botStatus = await botManager.getBotStatus(fac.id, fac);
+            fac.bot_status = botStatus.status;
+            if (botStatus.username) fac.bot_username = botStatus.username;
+            if (botStatus.error) fac.bot_error = botStatus.error;
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, faculties.length) }, worker));
         return sendJson(res, 200, faculties);
       } catch (e) {
         logger.error({ reqId, err: e }, 'GET /api/faculties error');
@@ -945,92 +933,78 @@ const server = http.createServer(async (req, res) => {
       const sourceFac = await dbHelper.getFacultyById(sourceId);
       if (!sourceFac) return sendJson(res, 404, { error: 'Source faculty not found' });
 
-      // Create new faculty (without tokens or users)
-      const newFacId = await dbHelper.createFaculty(data.name_en, data.name_ar, data.slug);
-      const newTelegramToken = data.telegram_token || '';
-      const newAdminChatId = data.admin_chat_id || '';
-      const newBotEnabled = data.bot_enabled !== undefined ? data.bot_enabled : 0;
+      if (!!data.telegram_token !== !!data.admin_chat_id) return sendJson(res, 400, { error: 'Supply both bot token and admin chat ID for attachments' });
+      const skipped = [];
+      const newId = await dbHelper.transaction(async () => {
+        const newFacId = await dbHelper.createFaculty(data.name_en, data.name_ar, data.slug);
+        const newTelegramToken = data.telegram_token || '';
+        const newAdminChatId = data.admin_chat_id || '';
+        const newBotEnabled = data.bot_enabled !== undefined ? data.bot_enabled : 0;
 
-      await dbHelper.updateFaculty(
-        newFacId, data.name_en, data.name_ar, data.slug,
-        newTelegramToken, newAdminChatId, sourceFac.welcome_en, sourceFac.welcome_ar, 
-        newBotEnabled, sourceFac.disabled_message_en, sourceFac.disabled_message_ar, sourceFac.telegram_api_server,
-        sourceFac.empty_msg_en, sourceFac.empty_msg_ar, sourceFac.unknown_msg_en, sourceFac.unknown_msg_ar,
-        sourceFac.no_file_msg_en, sourceFac.no_file_msg_ar
-      );
+        await dbHelper.updateFaculty(
+          newFacId, data.name_en, data.name_ar, data.slug,
+          newTelegramToken, newAdminChatId, sourceFac.welcome_en, sourceFac.welcome_ar, 
+          newBotEnabled, sourceFac.disabled_message_en, sourceFac.disabled_message_ar, sourceFac.telegram_api_server,
+          sourceFac.empty_msg_en, sourceFac.empty_msg_ar, sourceFac.unknown_msg_en, sourceFac.unknown_msg_ar,
+          sourceFac.no_file_msg_en, sourceFac.no_file_msg_ar, sourceFac.notify_new_user,
+          sourceFac.disabled_button_text, sourceFac.disabled_button_url, sourceFac.welcome_button_text, sourceFac.welcome_button_url
+        );
 
-      // If new bot is enabled and token provided, register its webhook
-      if (newBotEnabled && newTelegramToken) {
-         const newFac = await dbHelper.getFacultyById(newFacId);
-         await botManager.registerWebhookForFaculty(newFac, reqId).catch(e => logger.error({reqId, err: e}, 'Register webhook failed during duplicate'));
-      }
-
-      // Helper function to auto-migrate files if target bot token is available
-      async function migrateFile(sourceFileId, fileName, mimeType) {
-        if (!sourceFileId) return null;
-        if (!newTelegramToken || !newAdminChatId) return null; // Cannot copy between different bots if no target token
-        
-        try {
-          const stream = await botManager.getFileStreamFromTelegram(sourceId, reqId, sourceFileId);
-          const tmpPath = path.join(os.tmpdir(), `dup_${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${fileName}`);
-          const ws = fs.createWriteStream(tmpPath);
-          await new Promise((resolve, reject) => {
-            stream.pipe(ws);
-            ws.on('finish', resolve);
-            ws.on('error', reject);
-          });
-          
-          const tgResult = await botManager.uploadFileToTelegram(newFacId, reqId, tmpPath, fileName, mimeType);
-          cleanupTempFile(tmpPath);
-          
-          return tgResult.telegram_file_id;
-        } catch (e) {
-          logger.error({ reqId, err: e, sourceFileId }, 'Failed to auto-migrate file during duplication');
-          return null;
-        }
-      }
-
-      // Duplicate Menus mapping
-      const sourceMenus = await dbHelper.getMenusByFaculty(sourceId);
-      const menuIdMap = new Map(); // sourceId -> newId
-
-      // Level 1: Roots
-      for (const sm of sourceMenus.filter(m => m.parent_id === null)) {
-        const newFileId = await migrateFile(sm.telegram_file_id, sm.file_name, sm.mime_type);
-        const { rows } = await dbHelper.runQuery(`
-          INSERT INTO menus (faculty_id, parent_id, title_en, title_ar, reply_type, reply_content_en, reply_content_ar, file_name, telegram_file_id, mime_type, file_size, sort_order, inline_buttons)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id
-        `, [newFacId, null, sm.title_en, sm.title_ar, sm.reply_type, sm.reply_content_en, sm.reply_content_ar, sm.file_name, newFileId, sm.mime_type, sm.file_size, sm.sort_order, sm.inline_buttons]);
-        
-        menuIdMap.set(sm.id, rows[0].id);
-      }
-
-      // Level 2, 3, etc.
-      let keepProcessing = true;
-      while(keepProcessing) {
-        keepProcessing = false;
-        for (const sm of sourceMenus) {
-          if (sm.parent_id !== null && menuIdMap.has(sm.parent_id) && !menuIdMap.has(sm.id)) {
-            const newFileId = await migrateFile(sm.telegram_file_id, sm.file_name, sm.mime_type);
-            const { rows } = await dbHelper.runQuery(`
-              INSERT INTO menus (faculty_id, parent_id, title_en, title_ar, reply_type, reply_content_en, reply_content_ar, file_name, telegram_file_id, mime_type, file_size, sort_order, inline_buttons)
-              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id
-            `, [newFacId, menuIdMap.get(sm.parent_id), sm.title_en, sm.title_ar, sm.reply_type, sm.reply_content_en, sm.reply_content_ar, sm.file_name, newFileId, sm.mime_type, sm.file_size, sm.sort_order, sm.inline_buttons]);
-            
-            menuIdMap.set(sm.id, rows[0].id);
-            keepProcessing = true;
+        const migrated = new Map();
+        async function migrateFile(sourceFileId, name, mimeType) {
+          if (!sourceFileId) return null;
+          if (migrated.has(sourceFileId)) return migrated.get(sourceFileId);
+          if (!newTelegramToken || !newAdminChatId) {
+            skipped.push(name || 'attachment');
+            migrated.set(sourceFileId, null);
+            return null;
           }
+          const tmpPath = path.join(os.tmpdir(), 'dup_' + crypto.randomUUID());
+          try {
+            const stream = await botManager.getFileStreamFromTelegram(sourceId, reqId, sourceFileId);
+            await pipeline(stream, fs.createWriteStream(tmpPath));
+            const result = await botManager.uploadFileToTelegram(newFacId, reqId, tmpPath, name, mimeType);
+            if (!result.telegram_file_id) throw new Error('File migration failed');
+            migrated.set(sourceFileId, result.telegram_file_id);
+            return result.telegram_file_id;
+          } finally { await cleanupTempFile(tmpPath); }
         }
-      }
 
-      // Duplicate Announcements
-      const sourceAnns = await dbHelper.getAnnouncementsByFaculty(sourceId);
-      for (const sa of sourceAnns) {
-        const newFileId = await migrateFile(sa.telegram_file_id, sa.file_name, sa.mime_type);
-        await dbHelper.createAnnouncement(newFacId, sa.title_en, sa.title_ar, sa.content_en, sa.content_ar, sa.file_name, newFileId, sa.mime_type, sa.file_size);
+        const pending = new Map((await dbHelper.getMenusByFaculty(sourceId)).map(m => [m.id, m]));
+        const sourceFiles = await dbHelper.getFilesByMenuIds([...pending.keys()]);
+        const ids = new Map([[null, null]]);
+        while (pending.size) {
+          const before = pending.size;
+          for (const [key, m] of pending) {
+            if (!ids.has(m.parent_id)) continue;
+            const fileId = await migrateFile(m.telegram_file_id, m.file_name, m.mime_type);
+            const id = await dbHelper.createMenu(newFacId, ids.get(m.parent_id), m.title_en, m.title_ar,
+              m.reply_type, m.reply_content_en, m.reply_content_ar, m.file_name, fileId,
+              m.mime_type, m.file_size, m.sort_order, m.row_index);
+            await dbHelper.runQuery('UPDATE menus SET inline_buttons=$1,is_active=$3,is_hidden=$4 WHERE id=$2', [m.inline_buttons, id, m.is_active, m.is_hidden]);
+            for (const file of sourceFiles.get(key) || []) {
+              const fid = await migrateFile(file.telegram_file_id, file.file_name, file.mime_type);
+              if (fid) await dbHelper.runQuery(`INSERT INTO menu_files
+                (menu_id,telegram_file_id,file_name,mime_type,file_size,sort_order,created_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7)`, [id, fid, file.file_name, file.mime_type, file.file_size, file.sort_order, file.created_at]);
+            }
+            ids.set(key, id);
+            pending.delete(key);
+          }
+          if (before === pending.size) throw new Error('Invalid menu hierarchy');
+        }
+        for (const a of await dbHelper.getAnnouncementsByFaculty(sourceId)) {
+          const fid = await migrateFile(a.telegram_file_id, a.file_name, a.mime_type);
+          await dbHelper.createAnnouncement(newFacId, a.title_en, a.title_ar, a.content_en, a.content_ar,
+            a.file_name, fid, a.mime_type, a.file_size, a.is_pinned);
+        }
+        return newFacId;
+      });
+      if (data.bot_enabled && data.telegram_token) {
+        const fac = await dbHelper.getFacultyById(newId);
+        await botManager.registerWebhookForFaculty(fac, reqId).catch(err => logger.error({reqId, err}, 'Webhook registration failed'));
       }
-
-      return sendJson(res, 201, { id: newFacId });
+      return sendJson(res, 201, { id: newId, skipped });
     } catch (e) {
       logger.error({ reqId, err: e }, 'Duplicate faculty error');
       return sendJson(res, 500, { error: e.message });
@@ -1044,6 +1018,9 @@ const server = http.createServer(async (req, res) => {
         const facId = parsedUrl.searchParams.get('faculty_id');
         if (!facId) return sendJson(res, 400, { error: 'Missing faculty_id' });
         const menus = await dbHelper.getMenusByFaculty(facId);
+        const attachments = await dbHelper.getFilesByMenuIds(
+          menus.filter(m => m.reply_type === 'file').map(m => m.id)
+        );
         const enhancedMenus = [];
         for (const m of menus) {
           const enhanced = {
@@ -1051,7 +1028,7 @@ const server = http.createServer(async (req, res) => {
             file_url: m.telegram_file_id ? `/api/files/menu/${m.id}` : null
           };
           if (m.reply_type === 'file') {
-            const files = await dbHelper.getMenuFiles(m.id);
+            const files = attachments.get(m.id) || [];
             enhanced.files = files.map(f => ({
               id: f.id,
               file_name: f.file_name,
@@ -1071,36 +1048,24 @@ const server = http.createServer(async (req, res) => {
     else if (method === 'POST') {
       const tmpFiles = [];
       try {
-        const { fields, files } = await parseMultipart(req);
+        const { fields, files } = await parseMultipart(req, tmpFiles);
         
         let parentId = parseInt(fields.parent_id, 10);
         if (isNaN(parentId)) parentId = null;
 
         if (parentId !== null) {
-          if (parentId === id) {
-            return sendJson(res, 400, { error: 'Self-parenting is not allowed' });
-          }
-          const parentMenu = await dbHelper.getMenuById(parentId);
-          if (!parentMenu) return sendJson(res, 400, { error: 'Parent menu not found' });
-          if (parentMenu.faculty_id !== menu.faculty_id) return sendJson(res, 400, { error: 'Cross-faculty parent assignment not allowed' });
-          
-          let currentParentId = parentMenu.id;
-          let depth = 0;
-          while (currentParentId !== null && depth < 20) {
-            if (currentParentId === id) return sendJson(res, 400, { error: 'Circular reference detected' });
-            const currMenu = await dbHelper.getMenuById(currentParentId);
-            currentParentId = currMenu ? currMenu.parent_id : null;
-            depth++;
+          const parent = await dbHelper.getMenuById(parentId);
+          if (!parent || parent.faculty_id !== Number(fields.faculty_id)) {
+            return sendJson(res, 400, { error: 'Invalid parent menu' });
           }
         }
-        
+
         let fileName = null;
         let telegramFileId = null;
         let mimeType = null;
         let fileSize = null;
 
         if (files.file) {
-          tmpFiles.push(files.file.tmpPath);
           fileName = files.file.name;
           mimeType = files.file.mimeType;
           fileSize = files.file.size;
@@ -1119,32 +1084,35 @@ const server = http.createServer(async (req, res) => {
           fileSize = fields.file_size ? parseInt(fields.file_size, 10) : null;
         }
 
-        const id = await dbHelper.createMenu(
-          fields.faculty_id,
-          parentId,
-          fields.title_en,
-          fields.title_ar,
-          fields.reply_type,
-          fields.reply_content_en,
-          fields.reply_content_ar,
-          fileName,
-          telegramFileId,
-          mimeType,
-          fileSize,
-          parseInt(fields.sort_order || 0, 10),
-          parseInt(fields.row_index || 0, 10)
-        );
-        
-        if (telegramFileId) {
-          await dbHelper.addMenuFile(id, telegramFileId, fileName, mimeType, fileSize);
-        }
+        const id = await dbHelper.transaction(async () => {
+          const created = await dbHelper.createMenu(
+            fields.faculty_id,
+            parentId,
+            fields.title_en,
+            fields.title_ar,
+            fields.reply_type,
+            fields.reply_content_en,
+            fields.reply_content_ar,
+            fileName,
+            telegramFileId,
+            mimeType,
+            fileSize,
+            parseInt(fields.sort_order || 0, 10),
+            parseInt(fields.row_index || 0, 10)
+          );
+          
+          if (telegramFileId) {
+            await dbHelper.addMenuFile(created, telegramFileId, fileName, mimeType, fileSize);
+          }
+          return created;
+        });
         
         return sendJson(res, 201, { id });
       } catch (e) {
         logger.error({ reqId, err: e }, 'POST /api/menus error');
         return sendJson(res, 500, { error: e.message });
       } finally {
-        tmpFiles.forEach(cleanupTempFile);
+        await Promise.all(tmpFiles.map(cleanupTempFile));
       }
     }
   }
@@ -1155,7 +1123,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'PUT') {
       const tmpFiles = [];
       try {
-        const { fields, files } = await parseMultipart(req);
+        const { fields, files } = await parseMultipart(req, tmpFiles);
         const menu = await dbHelper.getMenuById(id);
         if (!menu) return sendJson(res, 404, { error: 'Menu not found' });
 
@@ -1171,12 +1139,12 @@ const server = http.createServer(async (req, res) => {
           if (parentMenu.faculty_id !== menu.faculty_id) return sendJson(res, 400, { error: 'Cross-faculty parent assignment not allowed' });
           
           let currentParentId = parentMenu.id;
-          let depth = 0;
-          while (currentParentId !== null && depth < 20) {
-            if (currentParentId === id) return sendJson(res, 400, { error: 'Circular reference detected' });
+          const visited = new Set([id]);
+          while (currentParentId !== null) {
+            if (visited.has(currentParentId)) return sendJson(res, 400, { error: 'Circular reference detected' });
+            visited.add(currentParentId);
             const currMenu = await dbHelper.getMenuById(currentParentId);
             currentParentId = currMenu ? currMenu.parent_id : null;
-            depth++;
           }
         }
 
@@ -1186,7 +1154,6 @@ const server = http.createServer(async (req, res) => {
         let fileSize = menu.file_size;
 
         if (files.file) {
-          tmpFiles.push(files.file.tmpPath);
           fileName = files.file.name;
           mimeType = files.file.mimeType;
           fileSize = files.file.size;
@@ -1210,37 +1177,39 @@ const server = http.createServer(async (req, res) => {
           fileSize = fields.file_size ? parseInt(fields.file_size, 10) : null;
         }
 
-        await dbHelper.updateMenu(
-          id,
-          parentId,
-          fields.title_en,
-          fields.title_ar,
-          fields.reply_type,
-          fields.reply_content_en,
-          fields.reply_content_ar,
-          fileName,
-          telegramFileId,
-          mimeType,
-          fileSize,
-          parseInt(fields.sort_order || 0, 10),
-          parseInt(fields.row_index || 0, 10)
-        );
+        await dbHelper.transaction(async () => {
+          await dbHelper.updateMenu(
+            id,
+            parentId,
+            fields.title_en,
+            fields.title_ar,
+            fields.reply_type,
+            fields.reply_content_en,
+            fields.reply_content_ar,
+            fileName,
+            telegramFileId,
+            mimeType,
+            fileSize,
+            parseInt(fields.sort_order || 0, 10),
+            parseInt(fields.row_index || 0, 10)
+          );
 
-        if (files.file) {
-          await dbHelper.addMenuFile(id, telegramFileId, fileName, mimeType, fileSize);
-        } else if (fields.remove_file === 'true') {
-          // Backward compatibility: clear the multiple files as well
-          await dbHelper.pool.query('DELETE FROM menu_files WHERE menu_id = $1', [id]);
-        } else if (fields.telegram_file_id && !menu.telegram_file_id) {
-          await dbHelper.addMenuFile(id, telegramFileId, fileName, mimeType, fileSize);
-        }
+          if (files.file) {
+            await dbHelper.addMenuFile(id, telegramFileId, fileName, mimeType, fileSize);
+          } else if (fields.remove_file === 'true') {
+            // Backward compatibility: clear the multiple files as well
+            await dbHelper.runQuery('DELETE FROM menu_files WHERE menu_id = $1', [id]);
+          } else if (fields.telegram_file_id && !menu.telegram_file_id) {
+            await dbHelper.addMenuFile(id, telegramFileId, fileName, mimeType, fileSize);
+          }
+        });
 
         return sendJson(res, 200, { success: true });
       } catch (e) {
         logger.error({ reqId, err: e }, 'PUT /api/menus error');
         return sendJson(res, 500, { error: e.message });
       } finally {
-        tmpFiles.forEach(cleanupTempFile);
+        await Promise.all(tmpFiles.map(cleanupTempFile));
       }
     } else if (method === 'DELETE') {
       try {
@@ -1290,7 +1259,7 @@ const server = http.createServer(async (req, res) => {
     else if (method === 'POST') {
       const tmpFiles = [];
       try {
-        const { fields, files } = await parseMultipart(req);
+        const { fields, files } = await parseMultipart(req, tmpFiles);
         
         let fileName = null;
         let telegramFileId = null;
@@ -1298,7 +1267,6 @@ const server = http.createServer(async (req, res) => {
         let fileSize = null;
 
         if (files.file) {
-          tmpFiles.push(files.file.tmpPath);
           fileName = files.file.name;
           mimeType = files.file.mimeType;
           fileSize = files.file.size;
@@ -1341,7 +1309,7 @@ const server = http.createServer(async (req, res) => {
         logger.error({ reqId, err: e }, 'POST /api/announcements error');
         return sendJson(res, 500, { error: e.message });
       } finally {
-        tmpFiles.forEach(cleanupTempFile);
+        await Promise.all(tmpFiles.map(cleanupTempFile));
       }
     }
   }
@@ -1512,27 +1480,28 @@ const server = http.createServer(async (req, res) => {
       return res.end('Forbidden');
     }
 
-    fs.stat(filePath, (err, stats) => {
-      if (err) {
-        res.writeHead(404);
-        return res.end('Not found');
-      }
-      
+    try {
+      let stats = await fs.promises.stat(filePath);
       if (stats.isDirectory()) {
         filePath = path.join(filePath, 'index.html');
+        stats = await fs.promises.stat(filePath);
       }
-
-      fs.readFile(filePath, (err, data) => {
-        if (err) {
-          res.writeHead(500);
-          return res.end('Server error');
-        }
-        
-        const ext = path.extname(filePath).toLowerCase();
-        res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-        res.end(data);
-      });
-    });
+      if (!stats.isFile()) return res.writeHead(404).end();
+      const etag = 'W/"' + stats.size + '-' + stats.mtimeMs + '"';
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'no-cache');
+      if (req.headers['if-none-match'] === etag) return res.writeHead(304).end();
+      const ext = path.extname(filePath).toLowerCase();
+      res.setHeader('Content-Type', MIME_TYPES[ext] || 'application/octet-stream');
+      res.setHeader('Content-Length', stats.size);
+      await pipeline(fs.createReadStream(filePath), res);
+    } catch (error) {
+      if (!res.headersSent && !res.destroyed) {
+        res.removeHeader('Content-Length');
+        res.writeHead(error.code === 'ENOENT' ? 404 : 500);
+        res.end(error.code === 'ENOENT' ? 'Not found' : 'Server error');
+      }
+    }
     return;
   }
 
@@ -1548,6 +1517,7 @@ function chatIdIdFromName(name) {
   return id;
 }
 
+const inbox = require('./src/inbox');
 const httpTerminator = createHttpTerminator({ server });
 
 async function gracefulShutdown(signal) {
@@ -1562,6 +1532,9 @@ async function gracefulShutdown(signal) {
     logger.info('HTTP server closed (active requests finished)');
 
     // 2. Close PostgreSQL connections
+    await inbox.stop();
+    await flushPendingNotifications();
+    if (dbHelper.backupPool !== dbHelper.pool) await dbHelper.backupPool.end();
     await dbHelper.pool.end();
     logger.info('PostgreSQL pool closed');
 
@@ -1577,16 +1550,12 @@ async function gracefulShutdown(signal) {
   }
 }
 
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+if (require.main === module) process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+if (require.main === module) process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 async function main() {
   try {
-    const requiredEnv = ['DATABASE_URL'];
-    const missing = requiredEnv.filter(e => !process.env[e]);
-    if (missing.length > 0) {
-      throw new Error(`Missing required environment variables: ${missing.join(', ')}`);
-    }
+    require('./src/deployment').checkEnvironment(process.env);
 
     // 1. Wait until initDb() finishes
     await dbHelper.initDb();
@@ -1600,7 +1569,8 @@ async function main() {
     // 3. Start Backup Scheduler
     await backup.startScheduler();
     
-    // 4. Start Telegram Bot (implicit by webhooks being enabled now)
+    inbox.start();
+    void recoverUnsentReports();
     
     // 5. Start HTTP server
     server.listen(PORT, '0.0.0.0', () => {
@@ -1613,6 +1583,7 @@ async function main() {
   }
 }
 
-main();
+if (require.main === module) main();
+module.exports = server;
 
 

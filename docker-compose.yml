@@ -8,6 +8,9 @@ services:
     environment:
       PORT: 3000
       NODE_ENV: development
+      INITIAL_ADMIN_USERNAME: ${INITIAL_ADMIN_USERNAME:-}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+      CACHE_NAMESPACE: ${CACHE_NAMESPACE:-default}
       DATABASE_URL: postgresql://fombot:fombot_password@postgres:5432/fombot
       S3_ENDPOINT: http://minio:9000
       S3_REGION: us-east-1
@@ -15,12 +18,12 @@ services:
       S3_ACCESS_KEY: minioadmin
       S3_SECRET_KEY: minioadmin
       WEBHOOK_URL: ${WEBHOOK_URL:-http://localhost:3000}
-      WEBHOOK_SECRET: dev-secret-change-in-production
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-secret-change-in-production}
       REDIS_URL: redis://redis:6379
       LOG_LEVEL: debug
       CACHE_TTL_SECONDS: 300
-      BACKUP_ENABLED: "false"
-      BACKUP_ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
+      BACKUP_ENABLED: "${BACKUP_ENABLED:-false}"
+      BACKUP_ENCRYPTION_KEY: "${BACKUP_ENCRYPTION_KEY:-}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -78,7 +81,7 @@ services:
       sleep 5;
       mc alias set local http://minio:9000 minioadmin minioadmin;
       mc mb --ignore-existing local/fombot-uploads;
-      mc anonymous set download local/fombot-uploads;
+      mc anonymous set none local/fombot-uploads;
       echo 'Bucket created successfully';
       "
 

@@ -1,15 +1,43 @@
 const { Pool } = require('pg');
 const logger = require('./logger');
-const cache = require('./cache');
+const sharedCache = require('./cache');
 const bcrypt = require('bcryptjs');
 
-// Create a connection pool using the DATABASE_URL environment variable
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
-  connectionTimeoutMillis: 10000,
-  idleTimeoutMillis: 30000
-});
+const { databaseOptions } = require('./src/deployment');
+const options = databaseOptions(process.env);
+const directOptions = databaseOptions(process.env, true);
+const pool = new Pool(options);
+// Neon pooled endpoints use transaction pooling. Backup locks require a direct session.
+const backupPool = options.connectionString === directOptions.connectionString
+  ? pool : new Pool(directOptions);
+for (const clientPool of new Set([pool, backupPool])) {
+  clientPool.on('error', err => logger.warn({code:err.code}, 'Idle database connection closed'));
+}
+
+const { AsyncLocalStorage } = require('node:async_hooks');
+const transactions = new AsyncLocalStorage();
+const connection = () => transactions.getStore()?.client || pool;
+const cache = {
+  get: key => transactions.getStore() ? null : sharedCache.get(key),
+  set: (...args) => transactions.getStore() ? undefined : sharedCache.set(...args),
+  del: key => transactions.getStore()?.pending.add(key) || sharedCache.del(key)
+};
+
+async function transaction(work) {
+  if (transactions.getStore()) return work();
+  const client = await pool.connect();
+  const pending = new Set();
+  try {
+    await client.query('BEGIN');
+    const result = await transactions.run({ client, pending }, work);
+    await client.query('COMMIT');
+    await Promise.all([...pending].map(key => sharedCache.del(key)));
+    return result;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally { client.release(); }
+}
 
 // Initialization state
 let initPromise = null;
@@ -22,7 +50,7 @@ const initStatus = {
  * Helper to execute a query.
  */
 async function runQuery(text, params = []) {
-  return await pool.query(text, params);
+  return await connection().query(text, params);
 }
 
 /**
@@ -45,7 +73,7 @@ async function safeInitQuery(queryText, params = [], { retries = 5, delay = 500,
         values: params,
         query_timeout: 15000
       };
-      const res = await pool.query(queryObj);
+      const res = await connection().query(queryObj);
       return res;
     } catch (err) {
       const isTransient = 
@@ -205,6 +233,16 @@ async function _initDb() {
       updated_at TIMESTAMPTZ DEFAULT NOW()
     )
   `);
+
+  await safeInitQuery(`
+    CREATE TABLE IF NOT EXISTS telegram_inbox (
+      faculty_id INTEGER NOT NULL REFERENCES faculties(id) ON DELETE CASCADE,
+      update_id BIGINT NOT NULL, payload JSONB, available_at TIMESTAMPTZ DEFAULT now(),
+      attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (faculty_id, update_id)
+    )
+  `);
+
+  await safeInitQuery('ALTER TABLE telegram_inbox ADD COLUMN IF NOT EXISTS lease_id UUID');
 
   // 6. Create admin_users table
   await safeInitQuery(`
@@ -407,6 +445,20 @@ async function _initDb() {
     await safeInitQuery(q).catch(e => logger.warn(`[DB Migration] Note: ${e.message}`));
   }
 
+  // Match the dashboard's order and keep processed inbox rows out of the worker index.
+  for (const index of [
+    'menus_faculty_order_idx ON menus (faculty_id, sort_order, id)',
+    'menus_parent_idx ON menus (parent_id)',
+    'menu_files_order_idx ON menu_files (menu_id, sort_order, created_at, id)',
+    'announcements_recent_idx ON announcements (faculty_id, sent_at DESC)',
+    'bot_users_recent_idx ON bot_users (faculty_id, created_at DESC)',
+    'inbox_pending_due_idx ON telegram_inbox (available_at, update_id) WHERE payload IS NOT NULL'
+  ]) {
+    await safeInitQuery('CREATE INDEX CONCURRENTLY IF NOT EXISTS ' + index);
+  }
+
+  for (const sql of require('./src/inbox-sql').indexes) await safeInitQuery(sql);
+
   // Seed data if empty
   await seedData();
   await seedAdminData();
@@ -502,7 +554,7 @@ async function getFaculties() {
   const cached = await cache.get(cacheKey);
   if (cached) return cached;
 
-  const { rows } = await pool.query('SELECT * FROM faculties ORDER BY name_en');
+  const { rows } = await connection().query('SELECT * FROM faculties ORDER BY name_en');
   await cache.set(cacheKey, rows);
   return rows;
 }
@@ -512,7 +564,7 @@ async function getFacultyById(id) {
   const cached = await cache.get(cacheKey);
   if (cached) return cached;
 
-  const { rows } = await pool.query('SELECT * FROM faculties WHERE id = $1', [id]);
+  const { rows } = await connection().query('SELECT * FROM faculties WHERE id = $1', [id]);
   if (rows[0]) await cache.set(cacheKey, rows[0]);
   return rows[0];
 }
@@ -522,13 +574,13 @@ async function getFacultyBySlug(slug) {
   const cached = await cache.get(cacheKey);
   if (cached) return cached;
 
-  const { rows } = await pool.query('SELECT * FROM faculties WHERE slug = $1', [slug]);
+  const { rows } = await connection().query('SELECT * FROM faculties WHERE slug = $1', [slug]);
   if (rows[0]) await cache.set(cacheKey, rows[0]);
   return rows[0];
 }
 
 async function createFaculty(nameEn, nameAr, slug) {
-  const { rows } = await pool.query(`
+  const { rows } = await connection().query(`
     INSERT INTO faculties (name_en, name_ar, slug) 
     VALUES ($1, $2, $3) RETURNING id
   `, [nameEn, nameAr, slug]);
@@ -537,16 +589,44 @@ async function createFaculty(nameEn, nameAr, slug) {
   return rows[0].id;
 }
 
+async function invalidateFaculty(id, slug) {
+  await cache.del('faculties:all');
+  await cache.del(`faculty:id:${id}`);
+  await cache.del(`faculty:slug:${slug}`);
+}
+
+async function syncAdmins(id, before, after) {
+  const split = list => [...new Set(String(list || '').split(',').map(x => x.trim()).filter(Boolean))];
+  const ids = split(after);
+  if (before === after) return;
+  for (const old of split(before)) {
+    if (!ids.includes(old)) await connection().query('DELETE FROM admins WHERE faculty_id=$1 AND chat_id=$2', [id, old]);
+  }
+  for (const [index, chat] of ids.entries()) {
+    await connection().query(`INSERT INTO admins(faculty_id,chat_id,role) VALUES($1,$2,$3)
+      ON CONFLICT(faculty_id,chat_id) DO UPDATE SET role=CASE
+        WHEN EXCLUDED.role='OWNER' THEN 'OWNER'
+        WHEN admins.role='OWNER' AND admins.chat_id=$4 THEN 'SUB_ADMIN'
+        ELSE admins.role END`, [id, chat, index ? 'SUB_ADMIN' : 'OWNER', split(before)[0] || null]);
+  }
+}
+
 async function updateFacultyMaintenanceMode(facultyId, mode) {
-  const result = await pool.query(
+  const result = await connection().query(
     'UPDATE faculties SET bot_maintenance_mode = $1 WHERE id = $2 RETURNING *',
     [mode, facultyId]
   );
+  if (result.rows[0]) await invalidateFaculty(facultyId, result.rows[0].slug);
   return result.rows[0];
 }
 
 async function updateFaculty(id, nameEn, nameAr, slug, token, adminChat, welcomeEn, welcomeAr, botEnabled, disabledEn, disabledAr, apiServer, emptyEn, emptyAr, unknownEn, unknownAr, noFileEn, noFileAr, notifyNewUser, disabledBtnText, disabledBtnUrl, welcomeBtnText, welcomeBtnUrl) {
-  await pool.query(`
+  if (!transactions.getStore()) return transaction(() => updateFaculty(...arguments));
+  const { rows: [previous] } = await connection().query('SELECT slug,admin_chat_id FROM faculties WHERE id=$1 FOR UPDATE', [id]);
+  if (!previous) throw new Error('Faculty not found');
+  await syncAdmins(id, previous.admin_chat_id, adminChat);
+  await invalidateFaculty(id, previous.slug);
+  await connection().query(`
     UPDATE faculties 
     SET name_en = $1, name_ar = $2, slug = $3, telegram_token = $4, admin_chat_id = $5,
         welcome_en = $6, welcome_ar = $7, bot_enabled = $8, disabled_message_en = $9, 
@@ -563,18 +643,23 @@ async function updateFaculty(id, nameEn, nameAr, slug, token, adminChat, welcome
 }
 
 async function updateAdminChatId(facultyId, newAdminChatIds) {
+  if (!transactions.getStore()) return transaction(() => updateAdminChatId(...arguments));
+  const { rows: [previous] } = await connection().query('SELECT slug,admin_chat_id FROM faculties WHERE id=$1 FOR UPDATE', [facultyId]);
+  if (!previous) throw new Error('Faculty not found');
+  await syncAdmins(facultyId, previous.admin_chat_id, newAdminChatIds);
+  await invalidateFaculty(facultyId, previous.slug);
   const fac = await getFacultyById(facultyId);
   if (!fac) return;
-  await pool.query('UPDATE faculties SET admin_chat_id = $1 WHERE id = $2', [newAdminChatIds, facultyId]);
+  await connection().query('UPDATE faculties SET admin_chat_id = $1 WHERE id = $2', [newAdminChatIds, facultyId]);
   await cache.del('faculties:all');
   await cache.del(`faculty:id:${facultyId}`);
   await cache.del(`faculty:slug:${fac.slug}`);
 }
 
 async function updateMonitoringEnabled(id, enabled) {
-  await pool.query('UPDATE faculties SET monitoring_enabled = $1, forward_user_messages = $1 WHERE id = $2', [enabled, id]);
-  await cache.del('faculties:all');
-  await cache.del(`faculty:id:${id}`);
+  await connection().query('UPDATE faculties SET monitoring_enabled = $1, forward_user_messages = $1 WHERE id = $2', [enabled, id]);
+  const record = await getFacultyById(id);
+  if (record) await invalidateFaculty(id, record.slug);
 }
 
 async function deleteFaculty(id) {
@@ -582,7 +667,11 @@ async function deleteFaculty(id) {
   if (fac) {
     await cache.del(`faculty:slug:${fac.slug}`);
   }
-  await pool.query('DELETE FROM faculties WHERE id = $1', [id]);
+  const { rows: menus } = await connection().query("SELECT id FROM menus WHERE faculty_id=$1", [id]);
+  await connection().query('DELETE FROM faculties WHERE id = $1', [id]);
+  await connection().query("DELETE FROM admin_states WHERE split_part(chat_id, ':', 1)=$1", [String(id)]);
+  await cache.del('menus:faculty:' + id);
+  for (const menu of menus) await cache.del('menu:id:' + menu.id);
   await cache.del('faculties:all');
   await cache.del(`faculty:id:${id}`);
 }
@@ -592,7 +681,7 @@ async function getMenusByFaculty(facultyId) {
   const cached = await cache.get(cacheKey);
   if (cached) return cached;
 
-  const { rows } = await pool.query('SELECT * FROM menus WHERE faculty_id = $1 ORDER BY sort_order ASC, id ASC', [facultyId]);
+  const { rows } = await connection().query('SELECT * FROM menus WHERE faculty_id = $1 ORDER BY sort_order ASC, id ASC', [facultyId]);
   await cache.set(cacheKey, rows);
   return rows;
 }
@@ -602,13 +691,13 @@ async function getMenuById(id) {
   const cached = await cache.get(cacheKey);
   if (cached) return cached;
 
-  const { rows } = await pool.query('SELECT * FROM menus WHERE id = $1', [id]);
+  const { rows } = await connection().query('SELECT * FROM menus WHERE id = $1', [id]);
   if (rows[0]) await cache.set(cacheKey, rows[0]);
   return rows[0];
 }
 
 async function createMenu(facultyId, parentId, titleEn, titleAr, replyType, contentEn, contentAr, fileName, telegramFileId, mimeType, fileSize, sortOrder, rowIndex) {
-  const { rows } = await pool.query(`
+  const { rows } = await connection().query(`
     INSERT INTO menus (faculty_id, parent_id, title_en, title_ar, reply_type, reply_content_en, reply_content_ar, file_name, telegram_file_id, mime_type, file_size, sort_order, row_index)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id
   `, [facultyId, parentId || null, titleEn, titleAr, replyType, contentEn, contentAr, fileName, telegramFileId, mimeType, fileSize, sortOrder || 0, rowIndex || 0]);
@@ -620,7 +709,7 @@ async function createMenu(facultyId, parentId, titleEn, titleAr, replyType, cont
 async function updateMenu(id, parentId, titleEn, titleAr, replyType, contentEn, contentAr, fileName, telegramFileId, mimeType, fileSize, sortOrder, rowIndex, inlineButtons = undefined) {
   const existing = await getMenuById(id);
   if (inlineButtons !== undefined) {
-    await pool.query(`
+    await connection().query(`
       UPDATE menus 
       SET parent_id = $1, title_en = $2, title_ar = $3, reply_type = $4, 
           reply_content_en = $5, reply_content_ar = $6, file_name = $7, telegram_file_id = $8, 
@@ -628,7 +717,7 @@ async function updateMenu(id, parentId, titleEn, titleAr, replyType, contentEn, 
       WHERE id = $14
     `, [parentId || null, titleEn, titleAr, replyType, contentEn, contentAr, fileName, telegramFileId, mimeType, fileSize, sortOrder || 0, rowIndex || 0, inlineButtons, id]);
   } else {
-    await pool.query(`
+    await connection().query(`
       UPDATE menus 
       SET parent_id = $1, title_en = $2, title_ar = $3, reply_type = $4, 
           reply_content_en = $5, reply_content_ar = $6, file_name = $7, telegram_file_id = $8, 
@@ -643,64 +732,92 @@ async function updateMenu(id, parentId, titleEn, titleAr, replyType, contentEn, 
 
 async function updateMenuFileId(id, fileId) {
   const existing = await getMenuById(id);
-  await pool.query('UPDATE menus SET telegram_file_id = $1 WHERE id = $2', [fileId, id]);
+  await connection().query('UPDATE menus SET telegram_file_id = $1 WHERE id = $2', [fileId, id]);
   if (existing) await cache.del(`menus:faculty:${existing.faculty_id}`);
   await cache.del(`menu:id:${id}`);
 }
 
 async function deleteMenu(id) {
   const existing = await getMenuById(id);
-  await pool.query('DELETE FROM menus WHERE id = $1', [id]);
+  const { rows: removed } = await connection().query(`WITH RECURSIVE tree AS (
+    SELECT id FROM menus WHERE id=$1 UNION SELECT m.id FROM menus m JOIN tree t ON m.parent_id=t.id
+  ) SELECT id FROM tree`, [id]);
+  await connection().query('DELETE FROM menus WHERE id = $1', [id]);
+  for (const child of removed) await cache.del('menu:id:' + child.id);
   if (existing) await cache.del(`menus:faculty:${existing.faculty_id}`);
   await cache.del(`menu:id:${id}`);
 }
 
 async function getMenuFiles(menuId) {
-  const { rows } = await pool.query('SELECT * FROM menu_files WHERE menu_id = $1 ORDER BY sort_order ASC, created_at ASC', [menuId]);
+  const { rows } = await connection().query('SELECT * FROM menu_files WHERE menu_id = $1 ORDER BY sort_order ASC, created_at ASC, id ASC', [menuId]);
   return rows;
 }
 
+async function getFilesByMenuIds(ids) {
+  const grouped = new Map();
+  if (!ids.length) return grouped;
+  const { rows } = await connection().query(`
+    SELECT * FROM menu_files WHERE menu_id = ANY($1::integer[])
+    ORDER BY menu_id, sort_order, created_at, id
+  `, [ids]);
+  for (const file of rows) {
+    if (!grouped.has(file.menu_id)) grouped.set(file.menu_id, []);
+    grouped.get(file.menu_id).push(file);
+  }
+  return grouped;
+}
+
 async function addMenuFile(menuId, telegramFileId, fileName, mimeType, fileSize) {
-  const { rows: countRows } = await pool.query('SELECT count(*) as count FROM menu_files WHERE menu_id = $1', [menuId]);
+  if (!transactions.getStore()) return transaction(() => addMenuFile(...arguments));
+  const { rows: [owner] } = await connection().query('SELECT faculty_id FROM menus WHERE id=$1 FOR UPDATE', [menuId]);
+  if (!owner) throw new Error('Menu not found');
+  await cache.del('menu:id:' + menuId);
+  await cache.del('menus:faculty:' + owner.faculty_id);
+  const { rows: countRows } = await connection().query('SELECT count(*) as count FROM menu_files WHERE menu_id = $1', [menuId]);
   if (parseInt(countRows[0].count, 10) >= 40) {
     throw new Error('Maximum of 40 files allowed per menu button.');
   }
 
-  const { rows } = await pool.query(`
+  const { rows } = await connection().query(`
     INSERT INTO menu_files (menu_id, telegram_file_id, file_name, mime_type, file_size)
     VALUES ($1, $2, $3, $4, $5) RETURNING id
   `, [menuId, telegramFileId, fileName, mimeType, fileSize]);
   
   // Update the legacy column for backward compatibility (stores the latest uploaded file)
-  await pool.query('UPDATE menus SET telegram_file_id = $1, file_name = $2, mime_type = $3, file_size = $4 WHERE id = $5', [telegramFileId, fileName, mimeType, fileSize, menuId]);
+  await connection().query('UPDATE menus SET telegram_file_id = $1, file_name = $2, mime_type = $3, file_size = $4 WHERE id = $5', [telegramFileId, fileName, mimeType, fileSize, menuId]);
   
   return rows[0].id;
 }
 
 async function deleteMenuFile(fileId) {
-  const { rows: fileRows } = await pool.query('SELECT menu_id FROM menu_files WHERE id = $1', [fileId]);
+  if (!transactions.getStore()) return transaction(() => deleteMenuFile(...arguments));
+  const { rows: fileRows } = await connection().query('SELECT menu_id FROM menu_files WHERE id = $1', [fileId]);
   if (fileRows.length === 0) return;
   const menuId = fileRows[0].menu_id;
 
-  await pool.query('DELETE FROM menu_files WHERE id = $1', [fileId]);
+  const { rows: [owner] } = await connection().query('SELECT faculty_id FROM menus WHERE id=$1 FOR UPDATE', [menuId]);
+  if (!owner) throw new Error('Menu not found');
+  await cache.del('menu:id:' + menuId);
+  await cache.del('menus:faculty:' + owner.faculty_id);
+  await connection().query('DELETE FROM menu_files WHERE id = $1', [fileId]);
 
   // Sync backward compatible columns to the latest uploaded file or null
-  const { rows: remaining } = await pool.query('SELECT * FROM menu_files WHERE menu_id = $1 ORDER BY id DESC LIMIT 1', [menuId]);
+  const { rows: remaining } = await connection().query('SELECT * FROM menu_files WHERE menu_id = $1 ORDER BY id DESC LIMIT 1', [menuId]);
   if (remaining.length > 0) {
     const f = remaining[0];
-    await pool.query('UPDATE menus SET telegram_file_id = $1, file_name = $2, mime_type = $3, file_size = $4 WHERE id = $5', [f.telegram_file_id, f.file_name, f.mime_type, f.file_size, menuId]);
+    await connection().query('UPDATE menus SET telegram_file_id = $1, file_name = $2, mime_type = $3, file_size = $4 WHERE id = $5', [f.telegram_file_id, f.file_name, f.mime_type, f.file_size, menuId]);
   } else {
-    await pool.query('UPDATE menus SET telegram_file_id = NULL, file_name = NULL, mime_type = NULL, file_size = NULL WHERE id = $1', [menuId]);
+    await connection().query('UPDATE menus SET telegram_file_id = NULL, file_name = NULL, mime_type = NULL, file_size = NULL WHERE id = $1', [menuId]);
   }
 }
 
 async function getAnnouncementsByFaculty(facultyId) {
-  const { rows } = await pool.query('SELECT * FROM announcements WHERE faculty_id = $1 ORDER BY sent_at DESC', [facultyId]);
+  const { rows } = await connection().query('SELECT * FROM announcements WHERE faculty_id = $1 ORDER BY sent_at DESC', [facultyId]);
   return rows; // Unlikely to need heavy caching for announcements list since it's only occasionally fetched by users/admins
 }
 
 async function createAnnouncement(facultyId, titleEn, titleAr, contentEn, contentAr, fileName, telegramFileId, mimeType, fileSize, isPinned = false) {
-  const { rows } = await pool.query(`
+  const { rows } = await connection().query(`
     INSERT INTO announcements (faculty_id, title_en, title_ar, content_en, content_ar, file_name, telegram_file_id, mime_type, file_size, is_pinned)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id
   `, [facultyId, titleEn, titleAr, contentEn, contentAr, fileName, telegramFileId, mimeType, fileSize, isPinned]);
@@ -709,49 +826,49 @@ async function createAnnouncement(facultyId, titleEn, titleAr, contentEn, conten
 
 async function addAnnouncementMessage(announcementId, chatId, messageId) {
   try {
-    await pool.query('INSERT INTO announcement_messages (announcement_id, chat_id, message_id) VALUES ($1, $2, $3)', [announcementId, chatId, messageId]);
+    await connection().query('INSERT INTO announcement_messages (announcement_id, chat_id, message_id) VALUES ($1, $2, $3)', [announcementId, chatId, messageId]);
   } catch(e) {
     logger.warn('Failed to save announcement message ' + e.message);
   }
 }
 
 async function getAnnouncementMessages(announcementId) {
-  const { rows } = await pool.query('SELECT chat_id, message_id FROM announcement_messages WHERE announcement_id = $1', [announcementId]);
+  const { rows } = await connection().query('SELECT chat_id, message_id FROM announcement_messages WHERE announcement_id = $1', [announcementId]);
   return rows;
 }
 
 async function getAnnouncementById(announcementId) {
-  const { rows } = await pool.query('SELECT * FROM announcements WHERE id = $1', [announcementId]);
+  const { rows } = await connection().query('SELECT * FROM announcements WHERE id = $1', [announcementId]);
   return rows.length ? rows[0] : null;
 }
 
 async function updateAnnouncementContent(id, titleAr, titleEn, contentAr, contentEn) {
-  await pool.query(
+  await connection().query(
     'UPDATE announcements SET title_ar = $1, title_en = $2, content_ar = $3, content_en = $4 WHERE id = $5',
     [titleAr, titleEn, contentAr, contentEn, id]
   );
 }
 
 async function deleteAnnouncement(id) {
-  await pool.query('DELETE FROM announcements WHERE id = $1', [id]);
+  await connection().query('DELETE FROM announcements WHERE id = $1', [id]);
 }
 
 async function updateAnnouncementFileId(id, fileId) {
-  await pool.query('UPDATE announcements SET telegram_file_id = $1 WHERE id = $2', [fileId, id]);
+  await connection().query('UPDATE announcements SET telegram_file_id = $1 WHERE id = $2', [fileId, id]);
 }
 
 async function getBotUser(facultyId, platform, chatId) {
   // We can cache the user state very briefly or rely on fast PG lookups.
   // DB is fast enough for single user lookups usually, but we could cache it.
-  const { rows } = await pool.query('SELECT * FROM bot_users WHERE faculty_id = $1 AND platform = $2 AND chat_id = $3', [facultyId, platform, chatId]);
+  const { rows } = await connection().query('SELECT * FROM bot_users WHERE faculty_id = $1 AND platform = $2 AND chat_id = $3', [facultyId, platform, chatId]);
   return rows[0];
 }
 
 async function upsertBotUser(facultyId, platform, chatId, username, language) {
-  const existing = await pool.query('SELECT id FROM bot_users WHERE faculty_id = $1 AND platform = $2 AND chat_id = $3', [facultyId, platform, chatId]);
+  const existing = await connection().query('SELECT id FROM bot_users WHERE faculty_id = $1 AND platform = $2 AND chat_id = $3', [facultyId, platform, chatId]);
   const isNew = existing.rowCount === 0;
 
-  const { rows } = await pool.query(`
+  const { rows } = await connection().query(`
     INSERT INTO bot_users (faculty_id, platform, chat_id, username, language)
     VALUES ($1, $2, $3, $4, $5)
     ON CONFLICT (faculty_id, platform, chat_id) 
@@ -766,24 +883,30 @@ async function upsertBotUser(facultyId, platform, chatId, username, language) {
 
 async function getBotUsersByFaculty(facultyId, platform = null) {
   if (platform) {
-    const { rows } = await pool.query('SELECT * FROM bot_users WHERE faculty_id = $1 AND platform = $2 ORDER BY created_at DESC', [facultyId, platform]);
+    const { rows } = await connection().query('SELECT * FROM bot_users WHERE faculty_id = $1 AND platform = $2 ORDER BY created_at DESC', [facultyId, platform]);
     return rows;
   }
-  const { rows } = await pool.query('SELECT * FROM bot_users WHERE faculty_id = $1 ORDER BY created_at DESC', [facultyId]);
+  const { rows } = await connection().query('SELECT * FROM bot_users WHERE faculty_id = $1 ORDER BY created_at DESC', [facultyId]);
   return rows;
 }
 
 async function updateBotUserMenu(userId, currentMenuId) {
-  await pool.query('UPDATE bot_users SET current_menu_id = $1 WHERE id = $2', [currentMenuId || null, userId]);
+  await connection().query('UPDATE bot_users SET current_menu_id = $1 WHERE id = $2', [currentMenuId || null, userId]);
 }
 
-async function getAdminState(chatId) {
-  const { rows } = await pool.query('SELECT state FROM admin_states WHERE chat_id = $1', [chatId]);
+// Keep the existing text primary key and isolate old, unscoped sessions.
+function stateKey(facultyId, chatId) {
+  if (!facultyId || chatId == null) throw new Error('Missing admin session scope');
+  return facultyId + ':' + chatId;
+}
+
+async function getAdminState(facultyId, chatId) {
+  const { rows } = await connection().query('SELECT state FROM admin_states WHERE chat_id = $1', [stateKey(facultyId, chatId)]);
   return rows[0] ? rows[0].state : null;
 }
 
-async function setAdminState(chatId, state, pushToHistory = false) {
-  const currentState = await getAdminState(chatId) || {};
+async function setAdminState(facultyId, chatId, state, pushToHistory = false) {
+  const currentState = await getAdminState(facultyId, chatId) || {};
   let history = currentState.history_stack || [];
 
   if (state.action === 'admin_home') {
@@ -802,64 +925,64 @@ async function setAdminState(chatId, state, pushToHistory = false) {
 
   state.history_stack = history;
 
-  await pool.query(`
+  await connection().query(`
     INSERT INTO admin_states (chat_id, state, updated_at)
     VALUES ($1, $2, NOW())
     ON CONFLICT (chat_id) DO UPDATE SET state = EXCLUDED.state, updated_at = NOW()
-  `, [chatId, JSON.stringify(state)]);
+  `, [stateKey(facultyId, chatId), JSON.stringify(state)]);
 }
 
-async function popAdminState(chatId) {
-  const currentState = await getAdminState(chatId) || {};
+async function popAdminState(facultyId, chatId) {
+  const currentState = await getAdminState(facultyId, chatId) || {};
   const history = currentState.history_stack || [];
   if (history.length > 0) {
     const prevState = history.pop();
     prevState.history_stack = history;
-    await pool.query('UPDATE admin_states SET state = $1, updated_at = NOW() WHERE chat_id = $2', [JSON.stringify(prevState), chatId]);
+    await connection().query('UPDATE admin_states SET state = $1, updated_at = NOW() WHERE chat_id = $2', [JSON.stringify(prevState), stateKey(facultyId, chatId)]);
     return prevState;
   }
   const homeState = { action: 'admin_home', history_stack: [] };
-  await pool.query('UPDATE admin_states SET state = $1, updated_at = NOW() WHERE chat_id = $2', [JSON.stringify(homeState), chatId]);
+  await connection().query('UPDATE admin_states SET state = $1, updated_at = NOW() WHERE chat_id = $2', [JSON.stringify(homeState), stateKey(facultyId, chatId)]);
   return homeState;
 }
 
-async function deleteAdminState(chatId) {
-  await pool.query('DELETE FROM admin_states WHERE chat_id = $1', [chatId]);
+async function deleteAdminState(facultyId, chatId) {
+  await connection().query('DELETE FROM admin_states WHERE chat_id = $1', [stateKey(facultyId, chatId)]);
 }
 
 async function getAdminByUsername(username) {
-  const { rows } = await pool.query('SELECT * FROM admin_users WHERE username = $1', [username]);
+  const { rows } = await connection().query('SELECT * FROM admin_users WHERE username = $1', [username]);
   return rows[0];
 }
 
 async function getAdminById(id) {
-  const { rows } = await pool.query('SELECT * FROM admin_users WHERE id = $1', [id]);
+  const { rows } = await connection().query('SELECT * FROM admin_users WHERE id = $1', [id]);
   return rows[0];
 }
 
 async function createAdmin(username, passwordHash, role) {
-  const { rows } = await pool.query('INSERT INTO admin_users (username, password_hash, role) VALUES ($1, $2, $3) RETURNING id', [username, passwordHash, role]);
+  const { rows } = await connection().query('INSERT INTO admin_users (username, password_hash, role) VALUES ($1, $2, $3) RETURNING id', [username, passwordHash, role]);
   return rows[0].id;
 }
 
 async function updateAdminPassword(id, passwordHash) {
-  await pool.query('UPDATE admin_users SET password_hash = $1 WHERE id = $2', [passwordHash, id]);
+  await connection().query('UPDATE admin_users SET password_hash = $1 WHERE id = $2', [passwordHash, id]);
 }
 
 async function toggleAdminStatus(id, active) {
-  await pool.query('UPDATE admin_users SET is_active = $1 WHERE id = $2', [active, id]);
+  await connection().query('UPDATE admin_users SET is_active = $1 WHERE id = $2', [active, id]);
 }
 
 async function deleteAdmin(id) {
-  await pool.query('DELETE FROM admin_users WHERE id = $1', [id]);
+  await connection().query('DELETE FROM admin_users WHERE id = $1', [id]);
 }
 
 async function updateLastLogin(id) {
-  await pool.query('UPDATE admin_users SET last_login_at = NOW() WHERE id = $1', [id]);
+  await connection().query('UPDATE admin_users SET last_login_at = NOW() WHERE id = $1', [id]);
 }
 
 async function getAllAdmins() {
-  const { rows } = await pool.query('SELECT id, username, role, is_active, is_deputy_owner, last_login_at, created_at FROM admin_users ORDER BY created_at ASC');
+  const { rows } = await connection().query('SELECT id, username, role, is_active, is_deputy_owner, last_login_at, created_at FROM admin_users ORDER BY created_at ASC');
   return rows;
 }
 
@@ -868,13 +991,13 @@ async function getAllAdmins() {
 // ==========================================
 
 async function getAdminRole(facultyId, chatId) {
-  const { rows } = await pool.query('SELECT role FROM admins WHERE faculty_id = $1 AND chat_id = $2', [facultyId, chatId]);
+  const { rows } = await connection().query('SELECT role FROM admins WHERE faculty_id = $1 AND chat_id = $2', [facultyId, chatId]);
   if (rows.length > 0) return rows[0].role;
   return null;
 }
 
 async function setAdminRole(facultyId, chatId, role) {
-  await pool.query(`
+  await connection().query(`
     INSERT INTO admins (faculty_id, chat_id, role) 
     VALUES ($1, $2, $3) 
     ON CONFLICT (faculty_id, chat_id) DO UPDATE SET role = $3
@@ -882,11 +1005,16 @@ async function setAdminRole(facultyId, chatId, role) {
 }
 
 async function removeAdmin(facultyId, chatId) {
-  await pool.query('DELETE FROM admins WHERE faculty_id = $1 AND chat_id = $2', [facultyId, chatId]);
+  if (!transactions.getStore()) return transaction(() => removeAdmin(facultyId, chatId));
+  const { rows: [fac] } = await connection().query('SELECT admin_chat_id FROM faculties WHERE id=$1 FOR UPDATE', [facultyId]);
+  const ids = (fac?.admin_chat_id || '').split(',').map(s => s.trim());
+  if (ids.includes(String(chatId))) await updateAdminChatId(facultyId, ids.filter(x => x !== String(chatId)).join(','));
+  await connection().query('DELETE FROM admins WHERE faculty_id = $1 AND chat_id = $2', [facultyId, chatId]);
+  await deleteAdminState(facultyId, chatId);
 }
 
 async function getAdminsByFaculty(facultyId) {
-  const { rows } = await pool.query('SELECT chat_id, role, created_at FROM admins WHERE faculty_id = $1 ORDER BY created_at ASC', [facultyId]);
+  const { rows } = await connection().query('SELECT chat_id, role, created_at FROM admins WHERE faculty_id = $1 ORDER BY created_at ASC', [facultyId]);
   return rows;
 }
 
@@ -908,29 +1036,29 @@ async function hasPermission(chatId, facultyId, permission) {
 }
 
 async function createSession(adminId, sessionHash, expiresAt) {
-  await pool.query('INSERT INTO admin_sessions (admin_id, session_hash, expires_at) VALUES ($1, $2, $3)', [adminId, sessionHash, expiresAt]);
+  await connection().query('INSERT INTO admin_sessions (admin_id, session_hash, expires_at) VALUES ($1, $2, $3)', [adminId, sessionHash, expiresAt]);
 }
 
 async function getSessionByHash(sessionHash) {
-  const { rows } = await pool.query('SELECT * FROM admin_sessions WHERE session_hash = $1 AND expires_at > NOW()', [sessionHash]);
+  const { rows } = await connection().query('SELECT * FROM admin_sessions WHERE session_hash = $1 AND expires_at > NOW()', [sessionHash]);
   return rows[0];
 }
 
 async function deleteSession(sessionHash) {
-  await pool.query('DELETE FROM admin_sessions WHERE session_hash = $1', [sessionHash]);
+  await connection().query('DELETE FROM admin_sessions WHERE session_hash = $1', [sessionHash]);
 }
 
 async function deleteAllSessions(adminId) {
-  await pool.query('DELETE FROM admin_sessions WHERE admin_id = $1', [adminId]);
+  await connection().query('DELETE FROM admin_sessions WHERE admin_id = $1', [adminId]);
 }
 
 async function cleanupExpiredSessions() {
-  await pool.query('DELETE FROM admin_sessions WHERE expires_at < NOW()');
+  await connection().query('DELETE FROM admin_sessions WHERE expires_at < NOW()');
 }
 
 async function logAdminAction(adminId, action, entity, entityId, ipAddress) {
   try {
-    await pool.query(
+    await connection().query(
       'INSERT INTO admin_audit_log (admin_id, action, entity_type, entity, entity_id, ip_address) VALUES ($1, $2, $3, $3, $4, $5)', 
       [adminId, action, entity, entityId, ipAddress]
     );
@@ -964,13 +1092,13 @@ async function toggleMenuStatus(menuId, field, value) {
 
 async function toggleFacultyForwarding(facultyId, value) {
   await runQuery(`UPDATE faculties SET forward_user_messages = $1, monitoring_enabled = $1 WHERE id = $2`, [value, facultyId]);
-  await cache.del('faculties:all');
-  await cache.del(`faculty:id:${facultyId}`);
+  const record = await getFacultyById(facultyId);
+  if (record) await invalidateFaculty(facultyId, record.slug);
 }
 
 async function updateUserActivity(facultyId, platform, chatId) {
   try {
-    await pool.query(
+    await connection().query(
       'UPDATE bot_users SET last_active_at = NOW(), is_blocked = FALSE WHERE faculty_id = $1 AND platform = $2 AND chat_id = $3',
       [facultyId, platform, chatId]
     );
@@ -981,7 +1109,7 @@ async function updateUserActivity(facultyId, platform, chatId) {
 
 async function blockBotUser(facultyId, platform, chatId) {
   try {
-    await pool.query(
+    await connection().query(
       'UPDATE bot_users SET is_blocked = TRUE WHERE faculty_id = $1 AND platform = $2 AND chat_id = $3',
       [facultyId, platform, chatId]
     );
@@ -992,7 +1120,7 @@ async function blockBotUser(facultyId, platform, chatId) {
 
 async function incrementMenuClickCount(menuId) {
   try {
-    await pool.query('UPDATE menus SET click_count = click_count + 1 WHERE id = $1', [menuId]);
+    await connection().query('UPDATE menus SET click_count = click_count + 1 WHERE id = $1', [menuId]);
   } catch (err) {
     logger.error('Error incrementing menu click count', err);
   }
@@ -1026,7 +1154,7 @@ async function updateTranslationField(table, id, enColumn, translatedText) {
 
 async function getSystemSetting(key, defaultValue = null) {
   try {
-    const { rows } = await pool.query('SELECT value FROM system_settings WHERE key = $1', [key]);
+    const { rows } = await connection().query('SELECT value FROM system_settings WHERE key = $1', [key]);
     if (rows.length > 0) {
       return rows[0].value;
     }
@@ -1039,7 +1167,7 @@ async function getSystemSetting(key, defaultValue = null) {
 
 async function setSystemSetting(key, value) {
   try {
-    await pool.query(
+    await connection().query(
       `INSERT INTO system_settings (key, value, updated_at) 
        VALUES ($1, $2, NOW()) 
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
@@ -1054,12 +1182,12 @@ async function setSystemSetting(key, value) {
 
 module.exports = {
   pool,
+  backupPool,
+  transaction,
   initStatus,
   runQuery,
   safeInitQuery,
   initDb,
-  getSystemSetting,
-  setSystemSetting,
   addAnnouncementMessage,
   getAnnouncementMessages,
   getAnnouncementById,
@@ -1086,6 +1214,7 @@ module.exports = {
   updateMenuFileId,
   deleteMenu,
   getMenuFiles,
+  getFilesByMenuIds,
   addMenuFile,
   deleteMenuFile,
   getAnnouncementsByFaculty,

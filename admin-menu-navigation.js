@@ -266,10 +266,10 @@ class AdminMenuNavigation {
       if (clickedMenu) {
         if (clickedMenu.reply_type === 'submenu') {
           await this.sendAdminMenuDetails(botCtx, chatId, clickedMenu.id, lang);
-          await dbHelper.setAdminState(chatId, { action: 'managing_menus', currentMenuId: clickedMenu.id, viewingMenuDetailsId: null });
+          await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'managing_menus', currentMenuId: clickedMenu.id, viewingMenuDetailsId: null });
           await this.sendAdminReplyMenus(botCtx, chatId, clickedMenu.id, lang);
         } else {
-          await dbHelper.setAdminState(chatId, { action: 'managing_menus', currentMenuId: state.currentMenuId, viewingMenuDetailsId: clickedMenu.id });
+          await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'managing_menus', currentMenuId: state.currentMenuId, viewingMenuDetailsId: clickedMenu.id });
           await this.sendAdminMenuDetails(botCtx, chatId, clickedMenu.id, lang);
         }
         return true;
@@ -277,7 +277,7 @@ class AdminMenuNavigation {
 
       // 2. Navigation Actions
       if (text === t('ar', 'BTN_CFG_HOME') || text === t('en', 'BTN_CFG_HOME')) {
-        await dbHelper.setAdminState(chatId, { action: 'admin_home' });
+        await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'admin_home' });
         await botCtx.sendAdminHome(chatId, lang);
         return true;
       }
@@ -285,20 +285,20 @@ class AdminMenuNavigation {
       if (text === t('ar', 'BTN_BACK') || text === t('en', 'BTN_BACK')) {
         if (state.viewingMenuDetailsId) {
           // If viewing details, go back to sibling list
-          await dbHelper.setAdminState(chatId, { action: 'managing_menus', currentMenuId: state.currentMenuId, viewingMenuDetailsId: null });
+          await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'managing_menus', currentMenuId: state.currentMenuId, viewingMenuDetailsId: null });
           await this.sendAdminReplyMenus(botCtx, chatId, state.currentMenuId, lang);
         } else if (state.currentMenuId !== null) {
           // If viewing sibling list, go to parent
           const currentMenu = await dbHelper.getMenuById(state.currentMenuId);
           if (currentMenu && currentMenu.parent_id !== null) {
-            await dbHelper.setAdminState(chatId, { action: 'managing_menus', currentMenuId: currentMenu.parent_id, viewingMenuDetailsId: null });
+            await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'managing_menus', currentMenuId: currentMenu.parent_id, viewingMenuDetailsId: null });
             await this.sendAdminReplyMenus(botCtx, chatId, currentMenu.parent_id, lang);
           } else {
-            await dbHelper.setAdminState(chatId, { action: 'managing_menus', currentMenuId: null, viewingMenuDetailsId: null });
+            await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'managing_menus', currentMenuId: null, viewingMenuDetailsId: null });
             await this.sendAdminReplyMenus(botCtx, chatId, null, lang);
           }
         } else {
-          await dbHelper.setAdminState(chatId, { action: 'admin_home' });
+          await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'admin_home' });
           await botCtx.sendAdminHome(chatId, lang);
         }
         return true;
@@ -317,7 +317,7 @@ class AdminMenuNavigation {
       }
       
       if (targetRow !== null) {
-        await dbHelper.setAdminState(chatId, { action: 'managing_menus_add_type', currentMenuId: state.currentMenuId, targetRow });
+        await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'managing_menus_add_type', currentMenuId: state.currentMenuId, targetRow });
         const canAddFolder = await dbHelper.hasPermission(chatId, botCtx.facultyId, 'MANAGE_FOLDERS');
         const keyboard = [];
         if (canAddFolder) {
@@ -336,7 +336,7 @@ class AdminMenuNavigation {
 
     if (state.action === 'managing_menus_add_type') {
       if (text === t('ar', 'BTN_CANCEL_OP') || text === t('en', 'BTN_CANCEL_OP')) {
-        await dbHelper.setAdminState(chatId, { action: 'managing_menus', currentMenuId: state.currentMenuId, viewingMenuDetailsId: null });
+        await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'managing_menus', currentMenuId: state.currentMenuId, viewingMenuDetailsId: null });
         await this.sendAdminReplyMenus(botCtx, chatId, state.currentMenuId, lang);
         return true;
       }
@@ -353,7 +353,7 @@ class AdminMenuNavigation {
       else if (text === t('ar', 'BTN_TEXT_BUTTON') || text === t('en', 'BTN_TEXT_BUTTON')) type = 'text';
 
       if (type) {
-        await dbHelper.setAdminState(chatId, { action: 'awaiting_newmenu_title_ar', currentMenuId: state.currentMenuId, newType: type, targetRow: state.targetRow });
+        await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'awaiting_newmenu_title_ar', currentMenuId: state.currentMenuId, newType: type, targetRow: state.targetRow });
         await botCtx.apiCall('sendMessage', { chat_id: chatId, text: t(lang, 'MSG_ADMIN_93'), reply_markup: cancelKb });
       }
       return true;
@@ -362,7 +362,7 @@ class AdminMenuNavigation {
     if (state.action === 'managing_menus_move_order') {
       const targetMenuId = state.menuId || state.viewingMenuDetailsId;
       if (text === t('ar', 'BTN_CANCEL_OP') || text === t('en', 'BTN_CANCEL_OP')) {
-        await dbHelper.setAdminState(chatId, { action: 'managing_menus', currentMenuId: state.currentMenuId, viewingMenuDetailsId: targetMenuId });
+        await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'managing_menus', currentMenuId: state.currentMenuId, viewingMenuDetailsId: targetMenuId });
         await this.sendAdminMenuDetails(botCtx, chatId, targetMenuId, lang);
         return true;
       }
@@ -380,7 +380,7 @@ class AdminMenuNavigation {
 
       if (targetRowDisplay !== null) {
         await this.moveMenuOrderPosition(botCtx, chatId, targetMenuId, targetRowDisplay, lang);
-        await dbHelper.setAdminState(chatId, { action: 'managing_menus', currentMenuId: state.currentMenuId, viewingMenuDetailsId: targetMenuId });
+        await dbHelper.setAdminState(botCtx.facultyId, chatId, { action: 'managing_menus', currentMenuId: state.currentMenuId, viewingMenuDetailsId: targetMenuId });
       }
       return true;
     }

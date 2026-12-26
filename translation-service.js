@@ -6,6 +6,7 @@ const translateApi = require('google-translate-api-x');
 class TranslationService {
   constructor() {
     this.memoryCache = new Map();
+    this.cacheLimit = 1000;
     this.dbInitialized = false;
   }
 
@@ -30,7 +31,7 @@ class TranslationService {
   }
 
   _generateHash(text, targetLang) {
-    return crypto.createHash('sha256').update(`${text}_${targetLang}`).digest('hex');
+    return crypto.createHash('sha256').update(`v2_${text}_${targetLang}`).digest('hex');
   }
 
   sanitizeTranslatedText(text) {
@@ -49,10 +50,15 @@ class TranslationService {
 
     // Strip ALL tags EXCEPT Telegram supported tags
     const allowedTags = 'b|strong|i|em|u|ins|s|strike|del|a|tg\\-emoji|code|pre|blockquote';
-    const tagRegex = new RegExp(`<\\/?(?!(${allowedTags})\\b)[^>]*>`, 'gi');
+    const tagRegex = new RegExp(`<(?!\\/?(${allowedTags})\\b)[^>]*>`, 'gi');
     cleaned = cleaned.replace(tagRegex, '');
 
     return cleaned;
+  }
+
+  remember(key, value) {
+    if (this.memoryCache.size >= this.cacheLimit) this.memoryCache.delete(this.memoryCache.keys().next().value);
+    this.memoryCache.set(key, { value, expires: Date.now() + 3600000 });
   }
 
   async translate(text, targetLang) {
@@ -66,9 +72,10 @@ class TranslationService {
     const hashKey = this._generateHash(text, targetLang);
 
     // 1. In-memory cache lookup
-    if (this.memoryCache.has(hashKey)) {
+    const entry = this.memoryCache.get(hashKey);
+    if (entry && entry.expires > Date.now()) {
       console.log('[Translation] Memory Cache Hit');
-      return this.memoryCache.get(hashKey);
+      return entry.value;
     }
 
     // 2. DB cache lookup
@@ -82,7 +89,7 @@ class TranslationService {
         if (rows.length > 0) {
           const savedTranslation = rows[0].text_translated;
           console.log('[Translation] DB Cache Hit');
-          this.memoryCache.set(hashKey, savedTranslation);
+          this.remember(hashKey, savedTranslation);
           return savedTranslation;
         }
       } catch (dbErr) {
@@ -137,10 +144,6 @@ class TranslationService {
     let processedText = parts.map(p => typeof p === 'string' ? p : p.token).join('');
 
     // 3. Google Translate API Call
-    console.log(`\n[Translation Debug] Source Lang: ${sourceLang} | Target Lang: ${targetLang}`);
-    console.log(`[Translation Debug] 1. Original Text:\n${text}`);
-    console.log(`[Translation Debug] 2. Text with Placeholders sent to Google:\n${processedText}`);
-    console.log(`[Translation Debug] Token Map:`, Object.fromEntries(placeholderMap));
     
     try {
       const response = await translateApi(processedText, {
@@ -151,7 +154,6 @@ class TranslationService {
       let translatedText = response.text;
 
       if (translatedText) {
-        console.log(`[Translation Debug] 3. Raw translated response from Google:\n${translatedText}`);
         
         // Restore placeholders and verify integrity
         let isValid = true;
@@ -159,8 +161,6 @@ class TranslationService {
 
         for (const [token, original] of placeholderMap.entries()) {
           if (!translatedText.includes(token)) {
-            console.error(`[Translation Debug] ❌ Token missing or corrupted after translation: ${token}`);
-            console.error(`[Translation Debug] Expected Token: ${token}, Original content: ${original}`);
             isValid = false;
             // Don't break, keep trying others to see full extent of corruption
           }
@@ -168,17 +168,15 @@ class TranslationService {
         }
 
         if (!isValid) {
-          console.warn('[Translation Debug] ⚠️ Fallback to original text due to corrupted placeholders');
           return text;
         }
         
-        console.log(`[Translation Debug] 4. Final Restored Text:\n${translatedText}\n`);
 
         
         translatedText = this.sanitizeTranslatedText(translatedText);
 
         // 4. Save to cache
-        this.memoryCache.set(hashKey, translatedText);
+        this.remember(hashKey, translatedText);
 
         if (this.dbInitialized) {
           try {

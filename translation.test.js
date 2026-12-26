@@ -6,7 +6,7 @@ const originalRequire = Module.prototype.require;
 Module.prototype.require = function(name) {
   if (name === 'pg') {
     return {
-      Pool: class {
+      Pool: class extends require('node:events').EventEmitter {
         query() { return Promise.resolve({ rows: [] }); }
       }
     };

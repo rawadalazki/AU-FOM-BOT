@@ -16,6 +16,7 @@ if (S3_ENDPOINT && S3_ACCESS_KEY && S3_SECRET_KEY) {
   s3Client = new S3Client({
     region: S3_REGION,
     endpoint: S3_ENDPOINT,
+    requestChecksumCalculation: 'WHEN_REQUIRED',
     credentials: {
       accessKeyId: S3_ACCESS_KEY,
       secretAccessKey: S3_SECRET_KEY

@@ -1,18 +1,20 @@
 # FOMbot - Multilingual Faculty Bot Manager
 
+[دليل GitHub وRender وNeon وCloudflare بالعربية](DEPLOY-AR.md)
+
 A production-ready, cloud-native, horizontally scalable platform to manage multiple Telegram bots for faculties or organizations.
 
 ## Key Features
 - **Stateless Architecture**: Safely run multiple replicas without sticky sessions.
-- **S3-Compatible Storage**: Uploads and downloads stream directly to/from S3 (Cloudflare R2, AWS S3, MinIO) without buffering in memory or on disk.
+- **File storage**: HTTP uploads use temporary disk space, then transfer to Telegram. S3-compatible storage holds database backups.
 - **PostgreSQL Data & State**: All data and intermediate admin flow state is stored in a transactional Postgres database.
 - **Optional Redis Caching**: Dramatically speeds up menu and config retrieval while falling back cleanly to Postgres if unavailable.
 - **Structured Logging (Pino)**: High performance JSON logging with Request ID correlation and sensitive data redaction.
 - **Production Probes**: Built-in `/health` and `/ready` endpoints for Kubernetes/Docker/Render deployments.
-- **Telegram File ID Caching**: Saves immense bandwidth by caching and reusing Telegram `file_id`s, while seamlessly falling back to S3 streaming if a file is purged by Telegram.
+- **Telegram files**: Attachments use Telegram file IDs. To duplicate attachments across bots, provide a new bot token and an admin chat that has started that bot.
 - **Robust Rate Limiting**: Distributed rate-limiting via Redis (with memory fallback) protects public APIs while guaranteeing legitimate webhook traffic is never blocked.
 - **Broadcast Reliability**: Incorporates exponential backoff to handle transient Telegram API errors without dropping announcements.
-- **Automated S3 Backups**: (Optional) Scheduled, automated backups of your PostgreSQL database pushed directly to S3 with configurable retention policies.
+- **Automated S3 Backups**: (Optional) Scheduled, automated backups of your PostgreSQL database pushed directly to S3 with retention of five backups.
 
 ## Configuration & Environment Variables
 
@@ -20,7 +22,7 @@ All configuration is done via environment variables.
 
 ### Core & Database
 - `PORT`: Port the HTTP server runs on (Default: `3000`)
-- `NODE_ENV`: Set to `production` in live environments (disables pretty-logging, enforces SSL DB checks).
+- `NODE_ENV`: Set to `production` in live environments (disables pretty-logging, uses a TLS connection for PostgreSQL).
 - `DATABASE_URL`: PostgreSQL connection string (e.g., `postgresql://user:pass@host:5432/db`)
 
 ### Object Storage (S3 / R2 / MinIO)
@@ -43,8 +45,17 @@ All configuration is done via environment variables.
 
 ### Automated Backups (Optional)
 - `BACKUP_ENABLED`: Set to `true` to enable automated database backups to S3.
-- `BACKUP_CRON`: Cron expression for the backup schedule (Default: `0 3 * * *` — 3 AM daily).
-- `BACKUP_RETENTION`: Number of recent backups to keep on S3 (Default: `7`).
+- BACKUP_ENCRYPTION_KEY must be 64 hexadecimal characters. Keep the same key to read existing backups.
+- Configure backup_interval_hours through the admin panel. Daily jobs run at 03:00 UTC. Retention is five archives.
+- Version 2 saves typed rows in batches under one PostgreSQL snapshot. The compressed archive and restore data still need memory. The schema dump is for reference. Restore checks the application schema and stages all tables before replacement. Version 1 CSV remains readable, but cannot distinguish empty text and NULL. Missing or inconsistent data aborts restore.
+- Pause incoming traffic and drain the Telegram inbox before restore. Inspect rows with attempts >= 10 and a non-null payload for manual review. Delivery retries may repeat external effects if the worker stops after sending.
+- Set CACHE_NAMESPACE per deployment when sharing Redis. Use letters, digits, underscores or hyphens.
+
+## Local verification
+
+Use Node.js 22 or newer and run npm ci followed by npm test. The tests use an in-memory PostgreSQL engine, localhost HTTP and simulated external services. For real startup configure DATABASE_URL, INITIAL_ADMIN_USERNAME, INITIAL_ADMIN_PASSWORD and the webhook variables before npm start. Set BACKUP_ENABLED=false for development without storage. Admin conversations from earlier versions restart on the next interaction because old state has no faculty identifier.
+
+For a widget embedded on another site, give the script the id unibot-widget-script and set data-faculty. By default the API uses the script origin. Override it with data-server-url if needed.
 
 ---
 
@@ -58,8 +69,7 @@ For container orchestrators (Kubernetes) or PaaS platforms (Render, Railway):
 - **Readiness Probe**: `GET /ready`
   Returns HTTP 200 only if the application is fully ready to serve traffic. This actively verifies:
   1. PostgreSQL connection is alive.
-  2. Redis connection is alive (if `REDIS_URL` was provided).
-  3. S3/Storage module is initialized.
+  2. Redis responds when its client is active.
 
 - **Metrics Endpoint**: `GET /metrics`
   Placeholder endpoint for Prometheus scraping.

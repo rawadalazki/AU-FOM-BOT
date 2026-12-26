@@ -1,6 +1,7 @@
 const { createClient } = require('redis');
 const logger = require('./logger');
 
+const prefix = 'fombot:' + (process.env.CACHE_NAMESPACE || 'default').replace(/[^a-zA-Z0-9_-]/g, '_') + ':';
 const REDIS_URL = process.env.REDIS_URL;
 const DEFAULT_TTL = parseInt(process.env.CACHE_TTL_SECONDS || '300', 10); // Default 5 mins
 
@@ -46,7 +47,7 @@ if (REDIS_URL) {
 async function get(key) {
   if (!isConnected || !client) return null;
   try {
-    const val = await client.get(key);
+    const val = await client.get(prefix + "data:" + key);
     if (val) return JSON.parse(val);
   } catch (err) {
     logger.warn({ err, key }, '[Cache] Error reading from cache');
@@ -64,7 +65,7 @@ async function set(key, value, ttlSeconds = DEFAULT_TTL) {
   if (!isConnected || !client) return;
   try {
     const str = JSON.stringify(value);
-    await client.set(key, str, { EX: ttlSeconds });
+    await client.set(prefix + "data:" + key, str, { EX: ttlSeconds });
   } catch (err) {
     logger.warn({ err, key }, '[Cache] Error writing to cache');
   }
@@ -77,7 +78,7 @@ async function set(key, value, ttlSeconds = DEFAULT_TTL) {
 async function del(key) {
   if (!isConnected || !client) return;
   try {
-    await client.del(key);
+    await client.del(prefix + "data:" + key);
   } catch (err) {
     logger.warn({ err, key }, '[Cache] Error deleting from cache');
   }
@@ -112,19 +113,28 @@ async function close() {
 }
 
 /**
- * Flush all keys from the cache.
+ * Invalidate only this application’s cached data.
  */
 async function flush() {
   if (!isConnected || !client) return;
   try {
-    await client.flushAll();
-    logger.info('[Cache] Flushed all keys');
+    for await (const key of client.scanIterator({ MATCH: prefix + 'data:*', COUNT: 100 })) {
+      await client.del(key);
+    }
   } catch (err) {
     logger.warn({ err }, '[Cache] Error flushing cache');
   }
 }
 
+async function incrementWindow(key, ms) {
+  return client.eval(`
+    local n = redis.call('INCR', KEYS[1])
+    if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+    return n`, { keys: [prefix + key], arguments: [String(ms)] });
+}
+
 module.exports = {
+  incrementWindow,
   get,
   set,
   del,

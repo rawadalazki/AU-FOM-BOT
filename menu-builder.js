@@ -53,7 +53,8 @@ async function buildMenuTree(facultyId) {
   // Count files per menu
   const fileCounts = new Map();
   const fileQuery = await dbHelper.pool.query(
-    'SELECT menu_id, COUNT(*) as fcount FROM menu_files GROUP BY menu_id'
+    'SELECT menu_id, COUNT(*) as fcount FROM menu_files WHERE menu_id = ANY($1::integer[]) GROUP BY menu_id',
+    [menus.map(menu => menu.id)]
   );
   for (const r of fileQuery.rows) {
     fileCounts.set(r.menu_id, parseInt(r.fcount, 10));

@@ -162,7 +162,7 @@ async function reportRuntimeError(errorContext) {
       if (errorContext.Telegram_User_ID && !users.includes(errorContext.Telegram_User_ID)) {
         users.push(errorContext.Telegram_User_ID);
       }
-      ctx.Affected_Users = users;
+      errorContext.Affected_Users = users;
       // Overwrite the most recent context
       
       await dbHelper.runQuery(`
@@ -193,8 +193,9 @@ async function reportRuntimeError(errorContext) {
       logId = res.rows[0].id;
     }
 
-    if (isFirst && !activeTimers.has(logId)) {
+    if (isFirst && errorContext.Faculty_ID && !activeTimers.has(logId)) {
       const timer = setTimeout(() => sendAggregatedReport(logId), 60000);
+      timer.unref();
       activeTimers.set(logId, timer);
     }
   } catch (e) {
@@ -290,7 +291,7 @@ async function recoverUnsentReports() {
   try {
     const { rows } = await dbHelper.runQuery(`
       SELECT id FROM runtime_error_logs 
-      WHERE notification_sent = false 
+      WHERE notification_sent = false AND faculty_id IS NOT NULL
       AND last_occurrence < NOW() - INTERVAL '1 minute'
     `);
     for (const row of rows) {

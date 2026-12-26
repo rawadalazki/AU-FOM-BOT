@@ -1,151 +1,337 @@
-const dbHelper = require('./database');
-const fs = require('node:fs');
-const path = require('node:path');
-
-console.log('--- STARTING DATABASE AND DUPLICATION API TEST ---');
-
-try {
-  // 1. Create a mock faculty
-  const slug = 'test-fac-' + Date.now();
-  console.log(`1. Creating test faculty with slug: ${slug}...`);
-  const facId = dbHelper.createFaculty('Test Engineering Faculty', 'كلية الهندسة التجريبية', slug, 'test-token');
-  console.log(`   Success! Faculty created with ID: ${facId}`);
-
-  // 2. Create nested menus
-  console.log('2. Inserting test menu structures (Parent & Child)...');
-  const parentId = dbHelper.createMenu(
-    facId,
-    null,
-    'Syllabus',
-    'المنهج الدراسي',
-    'submenu',
-    null,
-    null,
-    null,
-    null,
-    1
-  );
-  
-  const childId = dbHelper.createMenu(
-    facId,
-    parentId,
-    'Year 1 Syllabus',
-    'منهج السنة الأولى',
-    'text',
-    'Syllabus content here',
-    'تفاصيل المنهج هنا',
-    null,
-    null,
-    1
-  );
-
-  console.log(`   Success! Parent ID: ${parentId}, Child ID: ${childId}`);
-
-  // 3. Create mock announcement
-  console.log('3. Creating test announcement...');
-  const annId = dbHelper.createAnnouncement(
-    facId,
-    'Important Alert',
-    'تنبيه هام',
-    'English content',
-    'محتوى عربي',
-    null,
-    null
-  );
-  console.log(`   Success! Announcement ID: ${annId}`);
-
-  // 4. Duplicate the entire faculty configuration
-  console.log('4. Testing Duplication Engine logic...');
-  const targetSlug = slug + '-copy';
-  const targetFacId = dbHelper.createFaculty('Test Engineering Faculty (Copy)', 'كلية الهندسة التجريبية (نسخة)', targetSlug, '');
-  
-  // Clone Menus
-  const menus = dbHelper.getMenusByFaculty(facId);
-  const oldToNewId = {};
-  const insertMenuStmt = dbHelper.db.prepare(`
-    INSERT INTO menus (faculty_id, parent_id, title_en, title_ar, reply_type, reply_content_en, reply_content_ar, file_name, telegram_file_id, sort_order)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  let remaining = [...menus];
-  let progress = true;
-
-  while (remaining.length > 0 && progress) {
-    progress = false;
-    const nextRemaining = [];
-
-    for (const menu of remaining) {
-      if (menu.parent_id === null) {
-        const info = insertMenuStmt.run(
-          targetFacId,
-          null,
-          menu.title_en,
-          menu.title_ar,
-          menu.reply_type,
-          menu.reply_content_en,
-          menu.reply_content_ar,
-          menu.file_name,
-          menu.telegram_file_id,
-          menu.sort_order
-        );
-        oldToNewId[menu.id] = info.lastInsertRowid;
-        progress = true;
-      } else if (oldToNewId[menu.parent_id] !== undefined) {
-        const info = insertMenuStmt.run(
-          targetFacId,
-          oldToNewId[menu.parent_id],
-          menu.title_en,
-          menu.title_ar,
-          menu.reply_type,
-          menu.reply_content_en,
-          menu.reply_content_ar,
-          menu.file_name,
-          menu.telegram_file_id,
-          menu.sort_order
-        );
-        oldToNewId[menu.id] = info.lastInsertRowid;
-        progress = true;
-      } else {
-        nextRemaining.push(menu);
-      }
-    }
-    remaining = nextRemaining;
-  }
-
-  // 5. Verify the duplicated menu hierarchy
-  console.log('5. Verifying duplicated menu structure...');
-  const clonedMenus = dbHelper.getMenusByFaculty(targetFacId);
-  
-  if (clonedMenus.length !== 2) {
-    throw new Error(`Expected 2 cloned menus, but got: ${clonedMenus.length}`);
-  }
-
-  const clonedParent = clonedMenus.find(m => m.parent_id === null);
-  const clonedChild = clonedMenus.find(m => m.parent_id !== null);
-
-  if (!clonedParent || clonedParent.title_en !== 'Syllabus') {
-    throw new Error('Cloned parent menu not found or incorrect title');
-  }
-
-  if (!clonedChild || clonedChild.title_en !== 'Year 1 Syllabus') {
-    throw new Error('Cloned child menu not found or incorrect title');
-  }
-
-  if (clonedChild.parent_id !== clonedParent.id) {
-    throw new Error(`Parent-child mapping failed. Cloned child points to ${clonedChild.parent_id}, expected cloned parent ID ${clonedParent.id}`);
-  }
-
-  console.log('   Verification successful! Hierarchical tree successfully cloned.');
-
-  // Clean up test rows
-  console.log('6. Cleaning up test data...');
-  dbHelper.deleteFaculty(facId);
-  dbHelper.deleteFaculty(targetFacId);
-  console.log('   Cleanup done.');
-  
-  console.log('\n✅ ALL DATABASE TESTS PASSED SUCCESSFULLY! ✅');
-} catch (error) {
-  console.error('\n❌ TEST FAILED: ❌');
-  console.error(error.message);
-  process.exit(1);
+// Run against an isolated PostgreSQL engine. Never connect to a configured service.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { PGlite } = require('@electric-sql/pglite');
+const { Readable } = require('node:stream');
+for (const name of Object.keys(process.env)) {
+  if (/^(DATABASE_URL|S3_|REDIS_URL|TELEGRAM_|INITIAL_ADMIN_|BACKUP_|WEBHOOK_)/.test(name)) delete process.env[name];
 }
+Object.assign(process.env, {
+  NODE_ENV: 'test', LOG_LEVEL: 'silent', INITIAL_ADMIN_USERNAME: 'local_test',
+  INITIAL_ADMIN_PASSWORD: 'local_test_password', BACKUP_ENCRYPTION_KEY: 'aa'.repeat(32)
+});
+const db = require('./database');
+const bot = require('./bot-manager');
+const inbox = require('./src/inbox');
+const server = require('./server');
+const backup = require('./backup').backupService;
+const compressor = require('./src/backup/backup-compressor');
+const storage = require('./src/backup/backup-storage');
+
+test('local integration', async t => {
+  const pg = new PGlite();
+  const statements = [];
+  const client = {
+    async query(q, args) {
+      const sql = typeof q === 'string' ? q : q.text;
+      statements.push(sql);
+      const result = await pg.query(sql, args || q.values || []);
+      return { ...result, rowCount: result.affectedRows };
+    },
+    release() {}
+  };
+  db.pool.connect = async () => client;
+  db.pool.query = client.query;
+  t.after(async () => {
+    await inbox.stop();
+    await require("./error-reporter").flushPendingNotifications();
+    server.close();
+    await pg.close();
+    await db.pool.end();
+  });
+  await db.initDb();
+  await require('./error-reporter').initReporterDB();
+  await require('./translation-service').initDb();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  await t.test('uncached probes and Cloudflare-forwarded webhooks', async () => {
+    for (const path of ['/health','/ready']) {
+      const res = await fetch(url+path);
+      assert.equal(res.status,200);
+      assert.match(res.headers.get('cache-control'),/no-store/);
+      assert.equal((await res.json()).status,'ok');
+    }
+    const fac = await db.createFaculty('Probe','Probe','probe');
+    const endpoint = url+'/api/telegram/webhook/'+fac;
+    const headers = {'Content-Type':'application/json','X-Forwarded-Proto':'https'};
+    const opts = {method:'POST',headers,body:JSON.stringify({update_id:901})};
+    assert.equal((await fetch(endpoint,opts)).status,403);
+    headers['X-Telegram-Bot-Api-Secret-Token']=bot.getWebhookSecret(fac);
+    for(let i=0;i<2;i++) assert.equal((await fetch(endpoint,opts)).status,200);
+    assert.equal((await db.runQuery('SELECT update_id FROM telegram_inbox WHERE faculty_id=$1',[fac])).rows.length,1);
+    await db.deleteFaculty(fac);
+  });
+  const login = await fetch(url + '/api/auth/login', { method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ username:'local_test', password:'local_test_password' }) });
+  assert.equal(login.status, 200, await login.text());
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  await t.test('unchanged dashboard assets return an empty 304', async () => {
+    const first = await fetch(url+'/app.js');
+    assert.equal(first.status,200);
+    const etag = first.headers.get('etag');
+    assert.ok(etag);
+    const bytes = (await first.arrayBuffer()).byteLength;
+    assert.ok(bytes > 0);
+    assert.equal(Number(first.headers.get('content-length')),bytes);
+    const next = await fetch(url+'/app.js',{headers:{'If-None-Match':etag}});
+    assert.equal(next.status,304);
+    assert.equal((await next.arrayBuffer()).byteLength,0);
+  });
+  await t.test('dashboard query counts and attachment ordering', async t => {
+    const fac = await db.createFaculty('Performance','الأداء','perf');
+    await db.runQuery(`INSERT INTO menus (faculty_id,title_en,title_ar,reply_type,sort_order)
+      SELECT $1,n::text,n::text,'file',n FROM generate_series(1,100) n`, [fac]);
+    const menus = await db.getMenusByFaculty(fac);
+    await db.runQuery(`INSERT INTO menu_files(menu_id,telegram_file_id,file_name,sort_order)
+      VALUES ($1,'b','second',2),($1,'a','first',1)`, [menus[0].id]);
+    const measure = async (path,pattern) => {
+      statements.length = 0;
+      const res = await fetch(url+path,{headers:{cookie}});
+      assert.equal(res.status,200);
+      const data = await res.json();
+      const queries = statements.filter(sql => pattern.test(sql)).length;
+      t.diagnostic(path + ' queries: ' + queries);
+      return {data,queries};
+    };
+    const list = await measure('/api/menus?faculty_id='+fac,/FROM (menus|menu_files)\b/i);
+    assert.equal(list.data.length,100);
+    assert.deepEqual(list.data[0].files.map(f=>f.file_name),['first','second']);
+    assert.deepEqual(list.data[1].files,[]);
+    const tree = await require('./menu-builder').buildMenuTree(fac);
+    assert.equal(tree.length,100);
+    assert.equal(tree[0].file_count,2);
+    const faculties = await measure('/api/faculties',/FROM faculties\b/i);
+    assert.equal(faculties.data.find(f=>f.id===fac).bot_status,'Unknown');
+    await db.deleteFaculty(fac);
+    assert.equal(list.queries,2);
+    assert.equal(faculties.queries,1);
+  });
+  const send = async (path, body, method='POST') => {
+    const form = body instanceof FormData;
+    const res = await fetch(url + path, { method, headers: form ? { cookie } : { cookie, 'Content-Type':'application/json' },
+      body: form ? body : JSON.stringify(body) });
+    const data = await res.json();
+    assert.ok(res.ok, JSON.stringify(data));
+    return data;
+  };
+  const id = await db.createFaculty('Test','اختبار','test');
+  const parent = await db.createMenu(id,null,'Root','جذر','submenu');
+  let child;
+  await t.test('nested menus via HTTP', async () => {
+    const body = new FormData();
+    for (const [k,v] of Object.entries({faculty_id:id,parent_id:parent,title_en:'Child',title_ar:'فرع',reply_type:'file',row_index:3})) body.append(k,v);
+    child = (await send('/api/menus',body)).id;
+    assert.equal((await db.getMenuById(child)).parent_id,parent);
+    await send('/api/menus/'+child,body,'PUT');
+    await db.addMenuFile(child,'first','one','text/plain',1);
+    await db.addMenuFile(child,'second','two','text/plain',2);
+  });
+  await t.test('multipart cleanup on rejected parent', async () => {
+    const fs = require('node:fs');
+    const folder = require('node:os').tmpdir();
+    const marker = require('node:crypto').randomUUID()+'.txt';
+    const body = new FormData();
+    body.append('faculty_id',id);
+    body.append('parent_id','999999');
+    body.append('file',new Blob(['sample']),marker);
+    body.append('file',new Blob(['other']),marker);
+    const res = await fetch(url+'/api/menus',{method:'POST',headers:{cookie},body});
+    assert.equal(res.status,400);
+    assert.ok(!fs.readdirSync(folder).some(name=>name.endsWith(marker)));
+  });
+  await t.test('isolation and rollback', async () => {
+    await db.setAdminState(id,'12',{action:'one'});
+    await db.setAdminState(id+1,'12',{action:'two'});
+    assert.equal((await db.getAdminState(id,'12')).action,'one');
+    await assert.rejects(db.transaction(async () => {
+      await db.createFaculty('temp','temp','temp');
+      throw Error('abort');
+    }), /abort/);
+    assert.equal(await db.getFacultyBySlug('temp'),undefined);
+  });
+  await t.test('duplicate with attachments and admin',async () => {
+    bot.getFileStreamFromTelegram = async () => Readable.from(['sample']);
+    bot.uploadFileToTelegram = async (_,req,path,name) => ({telegram_file_id:'copy-'+name});
+    const copy = await send('/api/faculties/'+id+'/duplicate',{name_en:'Copy',name_ar:'نسخة',slug:'copy',telegram_token:'mock',admin_chat_id:'42'});
+    const menus = await db.getMenusByFaculty(copy.id);
+    assert.equal(menus.length,2);
+    const item = menus.find(m=>m.parent_id);
+    assert.equal(item.row_index,3);
+    assert.equal((await db.getMenuFiles(item.id)).length,2);
+    assert.equal((await db.getAdminsByFaculty(copy.id))[0].chat_id,'42');
+  });
+  await t.test('Telegram rate-limit retry respects retry_after', async () => {
+    const fac = await db.getFacultyBySlug('copy');
+    const service = await bot.getBotService(fac.id);
+    let calls=0;
+    service._rawApiCall = async () => ++calls===1
+      ? {ok:false,error_code:429,parameters:{retry_after:1}} : {ok:true};
+    const start = performance.now();
+    assert.ok((await service.apiCall('sendMessage',{chat_id:42})).ok);
+    assert.equal(calls,2);
+    assert.ok(performance.now()-start >= 990);
+  });
+  await t.test('live activity toggles in both locales', async () => {
+    const fac = await db.getFacultyBySlug('copy');
+    const svc = await bot.getBotService(fac.id);
+    const sent=[];
+    svc.apiCall = async (method, body) => { sent.push(body); return {ok:true}; };
+    for (const lang of ['en','ar']) {
+      const before = (await db.getFacultyById(fac.id)).forward_user_messages;
+      const text = require('./src/localization').t(lang,'BTN_LIVE_ACTIVITY');
+      await svc.handleAdminStateMessage('42',{text},lang,{action:'managing_config'});
+      assert.equal((await db.getFacultyById(fac.id)).forward_user_messages,!before);
+      assert.ok(sent.at(-1).reply_markup.keyboard.flat().some(button=>button.text===text));
+    }
+  });
+  await t.test('failed attachment transfer rolls back the copy', async () => {
+    const original = bot.uploadFileToTelegram;
+    let path;
+    bot.uploadFileToTelegram = async (_, req, tmp) => { path = tmp; throw Error('test transfer failure'); };
+    try {
+      await assert.rejects(send('/api/faculties/'+id+'/duplicate', {
+        name_en:'Partial',name_ar:'ناقص',slug:'partial',telegram_token:'mock',admin_chat_id:'42'
+      }), /test transfer failure/);
+      assert.equal(await db.getFacultyBySlug('partial'), undefined);
+      assert.ok(path);
+      assert.equal(require('node:fs').existsSync(path),false);
+    } finally { bot.uploadFileToTelegram = original; }
+  });
+  await t.test('cached maintenance, slug, menu files and recursive removal', async () => {
+    const cache = require('./cache');
+    const saved = {...cache};
+    const values = new Map();
+    Object.assign(cache,{get:k=>values.get(k),set:(k,v)=>values.set(k,v),del:k=>values.delete(k)});
+    try {
+      const fac = await db.createFaculty('Cache','بيانات','cache');
+      await db.getFacultyById(fac);
+      await db.getFacultyBySlug('cache');
+      await db.updateFacultyMaintenanceMode(fac,true);
+      assert.equal((await db.getFacultyBySlug('cache')).bot_maintenance_mode,true);
+      await db.updateFaculty(fac,'Cache','بيانات','changed',null,'44',null,null,0);
+      assert.equal(await db.getFacultyBySlug('cache'),undefined);
+      assert.equal(await db.getAdminRole(fac,'44'),'OWNER');
+      await db.updateAdminChatId(fac,'45');
+      assert.equal(await db.getAdminRole(fac,'44'),null);
+      assert.equal(await db.getAdminRole(fac,'45'),'OWNER');
+      const root = await db.createMenu(fac,null,'r','ر','submenu');
+      const leaf = await db.createMenu(fac,root,'l','ل','file');
+      await db.getMenuById(leaf);
+      await db.getMenusByFaculty(fac);
+      const file = await db.addMenuFile(leaf,'new','f','text/plain',1);
+      assert.equal((await db.getMenuById(leaf)).telegram_file_id,'new');
+      await db.deleteMenuFile(file);
+      assert.equal((await db.getMenuById(leaf)).telegram_file_id,null);
+      await db.deleteMenu(root);
+      assert.equal(await db.getMenuById(leaf),undefined);
+      await db.deleteFaculty(fac);
+    } finally { Object.assign(cache,saved); }
+  });
+  await t.test('two workers preserve order, deduplicate and recover leases', async () => {
+    await require('./inbox-check.cjs')(id);
+  });
+  await t.test('durable Telegram deduplication', async () => {
+    let calls=0;
+    bot.handleWebhookUpdate = async () => { calls++; };
+    await inbox.enqueue(id,{update_id:111});
+    await inbox.drain();
+    await inbox.enqueue(id,{update_id:111});
+    await inbox.drain();
+    assert.equal(calls,1);
+  });
+  await t.test('inbox continues after 50 updates before the next poll', async () => {
+    await db.runQuery(`INSERT INTO telegram_inbox(faculty_id,update_id,payload)
+      SELECT $1,n,jsonb_build_object('update_id',n) FROM generate_series(200,250) n`, [id]);
+    const seen = new Set();
+    const monitor = require('./src/monitoring/monitor');
+    const original = monitor.onIncomingUpdate;
+    const handler = bot.handleWebhookUpdate;
+    let timeout;
+    try {
+      monitor.onIncomingUpdate = async () => {};
+      await new Promise((resolve,reject) => {
+        timeout = setTimeout(()=>reject(Error('Batch did not resume')),2500);
+        bot.handleWebhookUpdate = async (_,update) => {
+          seen.add(update.update_id);
+          if (seen.size === 51) resolve();
+        };
+        inbox.start();
+      });
+    } finally {
+      clearTimeout(timeout);
+      await inbox.stop();
+      monitor.onIncomingUpdate = original;
+      bot.handleWebhookUpdate = handler;
+    }
+  });
+  await t.test('snapshot, incomplete archive rejection and restore',async () => {
+    await db.runQuery("UPDATE faculties SET welcome_ar='',welcome_en=NULL WHERE id=$1",[id]);
+    await db.runQuery("INSERT INTO translations_cache(hash_key,text_original,target_lang,text_translated) SELECT n::text,'x','en','y' FROM generate_series(1,270) n");
+    const files = await compressor.decompress(await compressor.compress(backup._dumpDatabase()));
+    assert.ok(files['translations_cache.1.json']);
+    const manifest = JSON.parse(files['manifest.json']);
+    await db.runQuery("UPDATE faculties SET welcome_ar='after' WHERE id=$1",[id]);
+    await assert.rejects(backup._restoreDatabase({...files,'menus.0.json':null},manifest), /Missing batch/);
+    assert.equal((await db.getFacultyById(id)).welcome_ar,'after');
+    const bad = structuredClone(manifest);
+    bad.tables.find(t=>t.name==='menus').rows++;
+    await assert.rejects(backup._restoreDatabase(files,bad),/Row count mismatch/);
+    const broken = JSON.parse(files['menus.0.json']);
+    broken[0].faculty_id = -1;
+    await assert.rejects(backup._restoreDatabase({...files,'menus.0.json':Buffer.from(JSON.stringify(broken))},manifest), /foreign key/i);
+    assert.equal((await db.getFacultyById(id)).welcome_ar,'after');
+    await backup._restoreDatabase(files,manifest);
+    const previous = structuredClone(manifest);
+    const table = previous.tables.find(t=>t.name==='telegram_inbox');
+    table.columns = table.columns.filter(c=>c!=='lease_id');
+    const oldFiles = {...files};
+    for (let i=0;i<table.parts;i++){
+      const key='telegram_inbox.'+i+'.json';
+      const rows=JSON.parse(files[key]);
+      for (const row of rows) delete row.lease_id;
+      oldFiles[key]=Buffer.from(JSON.stringify(rows));
+    }
+    await backup._restoreDatabase(oldFiles,previous);
+    const restored = await db.getFacultyById(id);
+    assert.equal(restored.welcome_ar,'');
+    assert.equal(restored.welcome_en,null);
+    assert.equal((await db.getMenuFiles(child)).length,2);
+    assert.ok(await db.createFaculty('Next','تالي','next'));
+  });
+  await t.test('encrypted backup roundtrip with local storage', async () => {
+    let bytes;
+    Object.assign(storage,{isAvailable:()=>true,upload:async(k,b)=>{bytes=b;},download:async()=>bytes,list:async()=>[]});
+    const result = await backup.createBackup('manual');
+    assert.ok(result.success,result.error);
+    const restored = await backup.restoreBackup(result.key);
+    assert.ok(restored.success,restored.error);
+    await db.setSystemSetting('last_auto_backup_at',new Date().toISOString());
+    assert.equal((await backup.createBackup('scheduler')).skipped,true);
+  });
+  await t.test('fixed-window fallback and Redis interface',async () => {
+    const {rateLimit} = require('./rate-limiter');
+    const cache = require('./cache');
+    const original = {...cache};
+    let n=0;
+    try {
+      for (const enabled of [false,true]) {
+        cache.isActive = () => enabled;
+        cache.incrementWindow = async (k,ms) => { assert.equal(ms,60000); return ++n; };
+        const req = {headers:{},socket:{remoteAddress:'local-test'}};
+        const res = {writeHead(status){this.status=status;},end(){}};
+        for(let i=0;i<100;i++) assert.equal(await rateLimit(req,res),true);
+        assert.equal(await rateLimit(req,res),false);
+        assert.equal(res.status,429);
+      }
+    } finally { Object.assign(cache,original); }
+  });
+  await t.test('legacy CSV archive and incomplete manifest',async () => {
+    const tables = ['faculties','menus','menu_files','announcements','announcement_messages','bot_users','bot_users_log',
+      'admin_states','admin_users','admin_sessions','admin_audit_log','admins'];
+    const manifest = { version:'1.0.0', tables:tables.map((name,i)=>({name,rows:i?0:1,hasData:!i})) };
+    const files = {'faculties.csv':Buffer.from('id,name_en,name_ar,slug\n333,"A, B",كلية,legacy\n')};
+    await assert.rejects(backup._restoreDatabase(files,{...manifest,tables:manifest.tables.slice(1)}),/Incomplete/);
+    await backup._restoreDatabase(files,manifest);
+    assert.equal((await db.getFacultyById(333)).name_en,'A, B');
+  });
+});
