@@ -678,18 +678,8 @@ class TelegramBotService {
         }
       }
 
-      const welcome = lang === 'ar' 
-        ? (faculty.welcome_ar || t(lang, 'LANGUAGE_UPDATED'))
-        : (faculty.welcome_en || t(lang, 'LANGUAGE_UPDATED'));
-
-      const payload = { chat_id: chatId, text: welcome };
-      if (faculty.welcome_button_text && faculty.welcome_button_url) {
-        payload.reply_markup = { inline_keyboard: [[{ text: faculty.welcome_button_text, url: faculty.welcome_button_url }]] };
-      }
-      await this.apiCall('sendMessage', payload);
-      
-      user = await dbHelper.getBotUser(this.facultyId, 'telegram', chatId);
-      await this.sendMenu(chatId, user ? user.current_menu_id : null, lang);
+      // The root menu already includes the welcome message and its optional link.
+      await this.sendMenu(chatId, user?.current_menu_id ?? null, lang);
     }
     else if (data.startsWith('fp_')) {
       // File pagination: fp_menuId_page
@@ -2250,7 +2240,7 @@ class TelegramBotService {
     let inlineKeyboardMarkup = null;
 
     if (parentId === null) {
-      promptText = lang === 'ar' ? (faculty.welcome_ar || 'مدحباٌ بك') : (faculty.welcome_en || 'Welcome');
+      promptText = lang === 'ar' ? (faculty.welcome_ar || 'مرحباً بك') : (faculty.welcome_en || 'Welcome');
       if (faculty.welcome_button_text && faculty.welcome_button_url) {
         inlineKeyboardMarkup = {
           inline_keyboard: [

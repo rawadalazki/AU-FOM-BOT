@@ -18,6 +18,48 @@ const backup = require('./backup').backupService;
 const compressor = require('./src/backup/backup-compressor');
 const storage = require('./src/backup/backup-storage');
 
+test('language changes render the current menu without a duplicate welcome', async t => {
+  const faculty = { id: 1, telegram_token: 'mock', welcome_ar: 'أهلاً', welcome_en: 'Welcome' };
+  const user = { id: 1, language: 'en', current_menu_id: null };
+  const menu = { id: 2, parent_id: null, title_ar: 'ملفات', title_en: 'Files' };
+  t.mock.method(db, 'getFacultyById', async () => faculty);
+  t.mock.method(db, 'getMenusByFaculty', async () => [menu]);
+  t.mock.method(db, 'getBotUser', async () => user);
+  t.mock.method(db, 'getAdminRole', async () => null);
+  t.mock.method(db, 'updateUserActivity', async () => {});
+  t.mock.method(db.pool, 'query', async () => ({rows: []}));
+  t.mock.method(db, 'upsertBotUser', async (...args) => {
+    user.language = args[4];
+    return user;
+  });
+  const service = await bot.getBotService(1);
+  const sent = [];
+  service.apiCall = async (method, payload) => {
+    if (method === 'sendMessage') sent.push(payload);
+    return {ok: true};
+  };
+  async function select(lang) {
+    sent.length = 0;
+    await service.handleCallbackQuery({id: 'test', data: 'lang_' + lang,
+      from: {first_name: 'Test'}, message: {chat: {id: 42}, message_id: 7}});
+    assert.equal(user.language, lang);
+  }
+  for (const lang of ['ar', 'en']) {
+    await select(lang);
+    assert.deepEqual(sent.map(p => p.text), [faculty['welcome_' + lang]]);
+    assert.equal(sent[0].reply_markup.keyboard[0][0].text, menu['title_' + lang]);
+  }
+  faculty.welcome_button_url = 'https://example.org';
+  faculty.welcome_button_text = 'Link';
+  await select('ar');
+  assert.equal(sent.filter(p => p.text === faculty.welcome_ar).length, 1);
+  assert.equal(sent[0].reply_markup.inline_keyboard[0][0].url, faculty.welcome_button_url);
+  assert.ok(sent[1].reply_markup.keyboard);
+  user.current_menu_id = 2;
+  await select('en');
+  assert.deepEqual(sent.map(p => p.text), ['Files']);
+});
+
 test('local integration', async t => {
   const pg = new PGlite();
   const statements = [];
