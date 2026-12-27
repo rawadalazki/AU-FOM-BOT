@@ -213,7 +213,31 @@ class TelegramBotService {
 
 
       if (update.message) {
-          await this.handleMessage(update.message);
+          const m = update.message;
+          let waiting;
+          if (update.coldStart === true && m.chat.type === 'private' && m.text === '/start') {
+            try {
+              const notice = await this.apiCall('sendMessage', {
+                chat_id: m.chat.id, text: '⏳ جارٍ تجهيز القائمة…', disable_notification: true
+              }, true);
+              if (notice.ok) waiting = notice.result?.message_id;
+            } catch {
+              this.logInfo('Wake notice unavailable');
+            }
+          }
+          const result = await this.handleMessage(m);
+          if (result?.ok && Number.isSafeInteger(waiting) && waiting > 0 &&
+              waiting !== result.result?.message_id) {
+            try {
+              const deleted = await this.apiCall('deleteMessage', {
+                chat_id: m.chat.id, message_id: waiting
+              });
+              if (!deleted.ok) this.logInfo('Wake notice cleanup declined');
+            } catch {
+              // Never replay a delivered menu because cleanup failed.
+              this.logInfo('Wake notice cleanup failed');
+            }
+          }
       } else if (update.callback_query) {
           await this.handleCallbackQuery(update.callback_query);
       } else {
@@ -306,9 +330,9 @@ class TelegramBotService {
       const res = await this.apiCall('sendMessage', payload);
       if (!res.ok) {
         delete payload.parse_mode;
-        await this.apiCall('sendMessage', payload);
+        return this.apiCall('sendMessage', payload);
       }
-      return;
+      return res;
     }
 
     if (faculty.forward_user_messages && !isAdmin) {
@@ -349,11 +373,9 @@ class TelegramBotService {
 
       await dbHelper.updateBotUserMenu(user.id, null);
       if (isNewUserRegistration || !user.language) {
-        await this.sendLanguageSelection(chatId, user.language || 'ar');
-      } else {
-        await this.sendMenu(chatId, null, user.language);
+        return this.sendLanguageSelection(chatId, user.language || 'ar');
       }
-      return;
+      return this.sendMenu(chatId, null, user.language);
     }
 
     if ((text === '/admin' || text === t('en', 'MSG_ADMIN_81') || text === t('ar', 'MSG_ADMIN_81') || text === t(user.language, 'MSG_ADMIN_81') || text === 'MSG_ADMIN_81') && isAdmin) {
@@ -2199,7 +2221,7 @@ class TelegramBotService {
 
 
   async sendLanguageSelection(chatId, lang = 'ar') {
-    await this.apiCall('sendMessage', {
+    return this.apiCall('sendMessage', {
       chat_id: chatId,
       text: t(lang, 'CHOOSE_LANGUAGE'),
       reply_markup: {
@@ -2350,13 +2372,14 @@ class TelegramBotService {
       if (res.error_code !== 403) {
         this.logError('Failed to send menu', null, { description: res.description, promptText, chat_id: chatId });
         // Fallback without Markdown if the welcome message has bad characters
-        await this.apiCall('sendMessage', {
+        return this.apiCall('sendMessage', {
           chat_id: chatId,
           text: promptText,
           reply_markup: replyMarkup
         });
       }
     }
+    return res;
   }
 
   async registerBotCommands() {

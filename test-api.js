@@ -60,6 +60,33 @@ test('language changes render the current menu without a duplicate welcome', asy
   assert.deepEqual(sent.map(p => p.text), ['Files']);
 });
 
+test('delete only the matching cold start notice after successful menu delivery', async t => {
+  const faculty = { id: 1, telegram_token: 'mock', welcome_ar: 'مرحباً' };
+  t.mock.method(db, 'getFacultyById', async () => faculty);
+  t.mock.method(db, 'getMenusByFaculty', async () => []);
+  t.mock.method(db, 'getBotUser', async () => ({id: 1, language: 'ar'}));
+  for (const name of ['getAdminRole','getAdminState','updateUserActivity','updateBotUserMenu']) {
+    t.mock.method(db, name, async () => null);
+  }
+  t.mock.method(db.pool, 'query', async () => ({rows: []}));
+  const svc = await bot.getBotService(1);
+  const message = { text: '/start', chat: {type: 'private', id: 11}, from: {id: 11} };
+  const calls = [];
+  let ok = true;
+  svc.apiCall = async (method, payload) => {
+    calls.push([method,payload.message_id]);
+    if (payload.text === '⏳ جارٍ تجهيز القائمة…') return {ok:true,result:{message_id:77}};
+    return {ok, error_code: ok ? undefined : 403, result:{message_id:99}};
+  };
+  await svc.handleUpdate({message});
+  assert.deepEqual(calls.splice(0), [['sendMessage',undefined]]);
+  await svc.handleUpdate({message,coldStart:true});
+  assert.deepEqual(calls.splice(0), [['sendMessage',undefined],['sendMessage',undefined],['deleteMessage',77]]);
+  ok = false;
+  await svc.handleUpdate({message,coldStart:true});
+  assert.deepEqual(calls.splice(0), [['sendMessage',undefined],['sendMessage',undefined]]);
+});
+
 test('local integration', async t => {
   const pg = new PGlite();
   const statements = [];

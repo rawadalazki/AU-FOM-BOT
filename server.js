@@ -154,6 +154,10 @@ async function cleanupTempFile(tmpPath) {
 }
 
 let isShuttingDown = false;
+let lastTraffic = Date.now();
+let resumedAt = 0;
+let sleptAt = 0;
+const sleepKey = 'bot-idle:' + (process.env.RENDER_SERVICE_ID || 'default');
 
 const server = http.createServer(async (req, res) => {
   if (isShuttingDown) {
@@ -166,6 +170,7 @@ const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
   const pathname = parsedUrl.pathname;
   const method = req.method;
+  if (pathname !== '/health' && pathname !== '/ready') lastTraffic = Date.now();
 
   logger.info({ reqId, method, pathname }, 'Incoming request');
 
@@ -241,6 +246,12 @@ const server = http.createServer(async (req, res) => {
       const update = await parseJson(req);
       
       if (!Number.isSafeInteger(update.update_id)) return sendJson(res, 400, { error: 'Invalid update' });
+      // Only trust the locally observed idle window, never an incoming notice ID.
+      delete update.wake_message_id;
+      const received = update.edge_received_at;
+      delete update.edge_received_at;
+      update.coldStart = sleptAt > 0 && Number.isSafeInteger(received) &&
+        received >= sleptAt && received < resumedAt && Date.now() - received < 120000;
       await inbox.enqueue(facultyId, update);
       return sendJson(res, 200, { ok: true });
     } catch (err) {
@@ -1534,6 +1545,13 @@ async function gracefulShutdown(signal) {
     // 2. Close PostgreSQL connections
     await inbox.stop();
     await flushPendingNotifications();
+    if (signal === 'SIGTERM' && process.env.RENDER_SERVICE_ID &&
+        Date.now() - lastTraffic >= 890000) {
+      const saved = await dbHelper.setSystemSetting(sleepKey, {
+        at: Date.now(), commit: process.env.RENDER_GIT_COMMIT
+      });
+      if (saved) logger.info('Recorded idle shutdown');
+    }
     if (dbHelper.backupPool !== dbHelper.pool) await dbHelper.backupPool.end();
     await dbHelper.pool.end();
     logger.info('PostgreSQL pool closed');
@@ -1559,6 +1577,16 @@ async function main() {
 
     // 1. Wait until initDb() finishes
     await dbHelper.initDb();
+    if (process.env.RENDER_SERVICE_ID) {
+      try {
+        const { rows } = await dbHelper.runQuery(
+          'DELETE FROM system_settings WHERE key = $1 RETURNING value', [sleepKey]);
+        const mark = rows[0]?.value;
+        if (mark && mark.commit === process.env.RENDER_GIT_COMMIT) sleptAt = mark.at;
+      } catch {
+        logger.warn('Idle marker unavailable, skipping wake notice');
+      }
+    }
     
     // 2. Initialize optional services
     await initReporterDB();
@@ -1574,6 +1602,8 @@ async function main() {
     
     // 5. Start HTTP server
     server.listen(PORT, '0.0.0.0', () => {
+      resumedAt = lastTraffic = Date.now();
+      if (sleptAt) logger.info('Resumed after idle shutdown');
       logger.info(`[Server] FOMbot server listening on port ${PORT}`);
       console.log('Server Ready');
     });
