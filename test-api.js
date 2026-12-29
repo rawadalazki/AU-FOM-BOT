@@ -340,6 +340,8 @@ test('local integration', async t => {
     assert.ok(files['translations_cache.1.json']);
     const manifest = JSON.parse(files['manifest.json']);
     await db.runQuery("UPDATE faculties SET welcome_ar='after' WHERE id=$1",[id]);
+    await db.runQuery('CREATE TABLE bot_memberships (id SERIAL PRIMARY KEY, faculty_id INTEGER REFERENCES faculties(id))');
+    await db.runQuery('INSERT INTO bot_memberships(faculty_id) VALUES ($1)',[id]);
     await assert.rejects(backup._restoreDatabase({...files,'menus.0.json':null},manifest), /Missing batch/);
     assert.equal((await db.getFacultyById(id)).welcome_ar,'after');
     const bad = structuredClone(manifest);
@@ -350,6 +352,8 @@ test('local integration', async t => {
     await assert.rejects(backup._restoreDatabase({...files,'menus.0.json':Buffer.from(JSON.stringify(broken))},manifest), /foreign key/i);
     assert.equal((await db.getFacultyById(id)).welcome_ar,'after');
     await backup._restoreDatabase(files,manifest);
+    assert.equal((await db.runQuery('SELECT faculty_id FROM bot_memberships')).rows[0].faculty_id,id);
+    assert.equal((await db.runQuery('SELECT count(*)::int AS n FROM admin_sessions')).rows[0].n,0);
     const previous = structuredClone(manifest);
     const table = previous.tables.find(t=>t.name==='telegram_inbox');
     table.columns = table.columns.filter(c=>c!=='lease_id');
@@ -372,8 +376,11 @@ test('local integration', async t => {
     Object.assign(storage,{isAvailable:()=>true,upload:async(k,b)=>{bytes=b;},download:async()=>bytes,list:async()=>[]});
     const result = await backup.createBackup('manual');
     assert.ok(result.success,result.error);
+    await db.runQuery('DELETE FROM bot_memberships');
     const restored = await backup.restoreBackup(result.key);
     assert.ok(restored.success,restored.error);
+    assert.equal((await db.runQuery('SELECT faculty_id FROM bot_memberships')).rows[0].faculty_id,id);
+    await db.runQuery('DROP TABLE bot_memberships');
     await db.setSystemSetting('last_auto_backup_at',new Date().toISOString());
     assert.equal((await backup.createBackup('scheduler')).skipped,true);
   });

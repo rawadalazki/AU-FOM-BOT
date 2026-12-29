@@ -45,6 +45,10 @@ const LEGACY_TABLES = [
 
 const TABLE_ORDER = [...LEGACY_TABLES, 'system_settings', 'runtime_error_logs', 'translations_cache', 'telegram_inbox'];
 const LOCK_ID = 13784612;
+async function hasMemberships(client) {
+  const { rows } = await client.query("SELECT to_regclass('public.bot_memberships') IS NOT NULL AS present");
+  return rows[0].present;
+}
 
 class BackupService {
   async _withLock(work) {
@@ -188,9 +192,11 @@ class BackupService {
     }
 
     const client = await pool.connect();
+    let committed = false;
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      for (const table of TABLE_ORDER) {
+      const tables = await hasMemberships(client) ? [...TABLE_ORDER, 'bot_memberships'] : TABLE_ORDER;
+      for (const table of tables) {
         const { fields } = await client.query(`SELECT * FROM "${table}" LIMIT 0`);
         const meta = { name: table, columns: fields.map(f => f.name), rows: 0, parts: 0 };
         await client.query(`DECLARE backup_rows CURSOR FOR SELECT row_to_json(t)::text AS line FROM "${table}" t`);
@@ -205,9 +211,10 @@ class BackupService {
         manifest.tables.push(meta);
       }
       await client.query('COMMIT');
+      committed = true;
       yield ['manifest.json', Buffer.from(JSON.stringify(manifest))];
     } finally {
-      if (manifest.tables.length !== TABLE_ORDER.length) await client.query('ROLLBACK').catch(() => {});
+      if (!committed) await client.query('ROLLBACK').catch(() => {});
       client.release();
     }
   }
@@ -267,7 +274,10 @@ class BackupService {
   async _restoreDatabase(dataMap, manifest) {
     const legacy = manifest.version === '1.0.0';
     if (!legacy && manifest.version !== '2.0.0') throw new Error('Unsupported backup version');
-    const tablesRestored = legacy ? LEGACY_TABLES : TABLE_ORDER;
+    const archivedMembers = !legacy && Array.isArray(manifest.tables) &&
+      manifest.tables.some(t => t.name === 'bot_memberships');
+    const tablesRestored = legacy ? LEGACY_TABLES :
+      archivedMembers ? [...TABLE_ORDER, 'bot_memberships'] : TABLE_ORDER;
     if (!Array.isArray(manifest.tables) || manifest.tables.length !== tablesRestored.length) throw new Error('Incomplete manifest');
     const entries = new Map(manifest.tables.map(t => [t.name, t]));
     for (const table of tablesRestored) {
@@ -319,13 +329,23 @@ class BackupService {
         WHERE i.faculty_id=s.faculty_id AND i.update_id=s.update_id`);
       await client.query(`INSERT INTO stage_telegram_inbox SELECT i.* FROM telegram_inbox i
         JOIN stage_faculties f ON f.id=i.faculty_id`);
-      const targets = legacy ? [...tablesRestored, 'telegram_inbox'] : tablesRestored;
+      const targets = legacy ? [...tablesRestored, 'telegram_inbox'] : [...tablesRestored];
+      // Older archives omitted this dependent table. Carry live rows through
+      // the transaction, keeping FK enforcement and aborting on any mismatch.
+      const preserveMembers = !archivedMembers && await hasMemberships(client);
+      if (preserveMembers) {
+        await client.query('LOCK TABLE public.bot_memberships IN ACCESS EXCLUSIVE MODE');
+        await client.query('CREATE TEMP TABLE saved_members ON COMMIT DROP AS SELECT * FROM public.bot_memberships');
+        targets.push('bot_memberships');
+      }
       await client.query('TRUNCATE ' + targets.join(', ') + ' RESTART IDENTITY');
       for (const table of tablesRestored) {
+        if (table === 'admin_sessions') continue;
         await client.query(`INSERT INTO "${table}" SELECT * FROM "stage_${table}"`);
       }
+      if (preserveMembers) await client.query('INSERT INTO public.bot_memberships SELECT * FROM saved_members');
       if (legacy) await client.query('INSERT INTO telegram_inbox SELECT i.* FROM stage_telegram_inbox i JOIN faculties f ON f.id=i.faculty_id');
-      await this._resetSequences(client, tablesRestored);
+      await this._resetSequences(client, targets);
       await client.query('COMMIT');
       require('../../translation-service').memoryCache.clear();
 

@@ -595,8 +595,32 @@ const server = http.createServer(async (req, res) => {
         const list = await bs.listBackups();
         if (!list.some(b => b.key === body.key)) return sendJson(res, 404, { error: 'Backup not found' });
 
+        const before = await dbHelper.runQuery('SELECT id FROM faculties');
+        const existing = new Set(before.rows.map(f => f.id));
         const result = await bs.restoreBackup(body.key);
         if (result.success) {
+          result.reconnectFailed = [];
+          try {
+            const restored = await dbHelper.getFaculties();
+            for (const fac of restored) {
+              if (existing.has(fac.id) || !fac.bot_enabled || !fac.telegram_token) continue;
+              try {
+                await botManager.registerWebhookForFaculty(fac, reqId);
+                const service = await botManager.getBotService(fac.id, reqId);
+                const info = await service.apiCall('getWebhookInfo', {});
+                if (!info.ok || info.result.url !== process.env.WEBHOOK_URL + '/api/telegram/webhook/' + fac.id) {
+                  throw Error('Webhook mismatch');
+                }
+                logger.info({facultyId:fac.id}, 'Restored bot webhook verified');
+              } catch {
+                result.reconnectFailed.push(fac.id);
+                logger.warn({facultyId:fac.id}, 'Restored bot needs manual reconnection');
+              }
+            }
+          } catch {
+            result.reconnectFailed.push('unknown');
+            logger.warn('Could not verify restored bots');
+          }
           await dbHelper.logAdminAction(adminUser.id, 'restore_backup', 'backups', body.key, await auth.getClientIp(req));
           return sendJson(res, 200, result);
         }

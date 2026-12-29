@@ -308,7 +308,6 @@ document.addEventListener('DOMContentLoaded', () => {
       loadBackups();
       loadBackupSettings();
     };
-    backupsTabBtn.addEventListener('click', triggerBackupLoad);
     backupsTabBtn.addEventListener('shown.bs.tab', triggerBackupLoad);
   }
   
@@ -321,7 +320,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const restoreConfirm = document.getElementById('restoreConfirmInput');
   if (restoreConfirm) {
     restoreConfirm.addEventListener('input', (e) => {
-      document.getElementById('confirmRestoreBtn').disabled = e.target.value !== 'RESTORE';
+      document.getElementById('confirmRestoreBtn').disabled = e.target.value.trim().toUpperCase() !== 'RESTORE';
     });
   }
   
@@ -474,7 +473,7 @@ async function loadBackups() {
         document.getElementById('restoreConfirmInput').value = '';
         document.getElementById('confirmRestoreBtn').disabled = true;
         document.getElementById('restoreBackupError').classList.add('d-none');
-        new bootstrap.Modal(document.getElementById('restoreBackupModal')).show();
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('restoreBackupModal')).show();
       });
     });
     
@@ -535,7 +534,9 @@ async function executeRestore() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Restore failed');
     
-    alert('Database restored successfully! All active sessions have been terminated. You will now be redirected to login.');
+    const warning = data.reconnectFailed?.length
+      ? ' Check Save & Connect for these bot IDs: ' + data.reconnectFailed.join(', ') : '';
+    alert('Database restored successfully. Please sign in again.' + warning);
     window.location.href = '/login.html';
   } catch(e) {
     errDiv.textContent = e.message;
