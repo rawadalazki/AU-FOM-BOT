@@ -48,8 +48,8 @@ test('language changes render the current menu without a duplicate welcome', asy
     await select(lang);
     assert.deepEqual(sent.map(p => p.text), [faculty['welcome_' + lang]]);
     const hint = sent[0].reply_markup.input_field_placeholder;
-    assert.equal(hint, lang === 'ar' ? 'اضغط زر البدء وانتظر ٣٠ ثانية للتشغيل' : 'Press Start and wait 30 seconds for the bot to start');
-    assert.ok(hint.length <= 64);
+    assert.equal(hint, lang === 'ar' ? 'اضغط البدء وانتظر ٣٠ ث' : 'Tap Start, wait 30s');
+    assert.ok(hint.length <= 22);
     assert.equal(sent[0].reply_markup.keyboard[0][0].text, menu['title_' + lang]);
   }
   faculty.welcome_button_url = 'https://example.org';
