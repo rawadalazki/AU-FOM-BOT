@@ -256,6 +256,31 @@ class TelegramBotService {
     const chatId = message.chat.id.toString();
     const text = message.text || '';
     
+    const faculty = await dbHelper.getFacultyById(this.facultyId);
+    if (!faculty) return;
+
+    let isNewUserRegistration = false;
+    let user = await dbHelper.getBotUser(this.facultyId, 'telegram', chatId);
+    const isAdmin = !!(await dbHelper.getAdminRole(faculty.id, chatId));
+    const isStart = text === '/start' || text.startsWith('/start ');
+    const isSearch = ['/search ', 'بحث ', 'ابحث '].some(prefix => text.startsWith(prefix));
+    const isBack = ['/back', t('ar','BTN_BACK'), t('en','BTN_BACK'), 'BTN_BACK'].includes(text);
+    const isHome = [t('ar','BTN_HOME'), t('en','BTN_HOME'), 'BTN_HOME'].includes(text);
+    const matchesButton = m => m.parent_id === user?.current_menu_id &&
+      (isAdmin || m.is_hidden !== true) &&
+      [m.title_ar, m.title_en].some(title => title && title.toLowerCase() === text.toLowerCase());
+    let visibleMenus;
+    // Filter before registration, activity tracking, notifications and forwarding.
+    if (!isAdmin) {
+      if (!text) return;
+      if (!isStart && !isSearch && !isBack && !isHome &&
+          !['/changelanguage','/id','/myid'].includes(text)) {
+        if (!user) return;
+        visibleMenus = await dbHelper.getMenusByFaculty(this.facultyId);
+        if (!visibleMenus.some(matchesButton)) return;
+      }
+    }
+
     this.updateUserContext(chatId, {
       telegramUserId: message.from.id,
       username: message.from.username || 'Unknown',
@@ -278,11 +303,6 @@ class TelegramBotService {
       });
     } catch(e) {}
 
-    const faculty = await dbHelper.getFacultyById(this.facultyId);
-    if (!faculty) return;
-
-    let isNewUserRegistration = false;
-    let user = await dbHelper.getBotUser(this.facultyId, 'telegram', chatId);
     if (!user) {
       console.log(`[LANG] New user: showing language selector`);
       user = await dbHelper.upsertBotUser(
@@ -315,8 +335,6 @@ class TelegramBotService {
       }
     }
 
-    const adminRole = await dbHelper.getAdminRole(faculty.id, chatId);
-    const isAdmin = !!adminRole;
     if ((faculty.bot_enabled === 0 || faculty.bot_maintenance_mode) && !isAdmin) {
       const disabledMsg = user.language === 'ar' 
         ? (faculty.disabled_message_ar || 'عذراً، البوت متوقف حالياً للصيانة والتحديثات.') 
@@ -357,7 +375,7 @@ class TelegramBotService {
 
     const adminState = await dbHelper.getAdminState(this.facultyId, chatId);
 
-    if (text === '/start' || text.startsWith('/start ')) {
+    if (isStart) {
       if (adminState) {
         await dbHelper.deleteAdminState(this.facultyId, chatId);
       }
@@ -403,30 +421,25 @@ class TelegramBotService {
       return;
     }
 
-    if (text === '/back' || text === t('en', 'BTN_BACK') || text === t('ar', 'BTN_BACK') || text === t(user.language, 'BTN_BACK') || text === 'BTN_BACK') {
+    if (isBack) {
       await this.handleBackNavigation(chatId, user);
       return;
     }
 
-    if (text.startsWith('/search ') || text.startsWith('بحث ') || text.startsWith('ابحث ')) {
+    if (isSearch) {
       const query = text.replace(/^\/search\s+|^بحث\s+|^ابحث\s+/i, '').trim();
       await this.searchFiles(chatId, query, user.language);
       return;
     }
 
     const currentMenuId = user.current_menu_id;
-    const menus = await dbHelper.getMenusByFaculty(this.facultyId);
-    const siblings = menus.filter(m => m.parent_id === currentMenuId);
-
-    const clickedMenu = siblings.find(m => 
-      (m.title_en && m.title_en.toLowerCase() === text.toLowerCase()) || 
-      (m.title_ar && m.title_ar.toLowerCase() === text.toLowerCase())
-    );
+    const menus = visibleMenus ?? await dbHelper.getMenusByFaculty(this.facultyId);
+    const clickedMenu = menus.find(matchesButton);
 
     if (clickedMenu) {
       await this.processMenuClick(chatId, user, clickedMenu, menus);
     } else {
-      if (text === t(user.language, 'BTN_HOME') || text === t('ar', 'BTN_HOME') || text === t('en', 'BTN_HOME') || text === 'BTN_HOME') {
+      if (isHome) {
         await dbHelper.updateBotUserMenu(user.id, null);
         await this.sendMenu(chatId, null, user.language);
         return;
@@ -2339,7 +2352,8 @@ class TelegramBotService {
     }
 
     const replyMarkup = keyboard.length > 0 ? {
-      keyboard, resize_keyboard: true, input_field_placeholder: t(lang, 'MENU_INPUT_HINT')
+      keyboard, resize_keyboard: true, ...(!isAdmin && { is_persistent: true }),
+      input_field_placeholder: t(lang, 'MENU_INPUT_HINT')
     } : { remove_keyboard: true };
 
     let res;
