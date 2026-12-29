@@ -1,3 +1,4 @@
+const menuLabels = require('./src/menu-labels');
 const https = require('node:https');
 const crypto = require('node:crypto');
 const monitor = require('./src/monitoring/monitor');
@@ -264,11 +265,17 @@ class TelegramBotService {
     const isAdmin = !!(await dbHelper.getAdminRole(faculty.id, chatId));
     const isStart = text === '/start' || text.startsWith('/start ');
     const isSearch = ['/search ', 'بحث ', 'ابحث '].some(prefix => text.startsWith(prefix));
-    const isBack = ['/back', t('ar','BTN_BACK'), t('en','BTN_BACK'), 'BTN_BACK'].includes(text);
-    const isHome = [t('ar','BTN_HOME'), t('en','BTN_HOME'), 'BTN_HOME'].includes(text);
-    const matchesButton = m => m.parent_id === user?.current_menu_id &&
-      (isAdmin || m.is_hidden !== true) &&
-      [m.title_ar, m.title_en].some(title => title && title.toLowerCase() === text.toLowerCase());
+    const isBack = [menuLabels.button(t('ar','BTN_BACK'), 'ar'), '/back', t('ar','BTN_BACK'), t('en','BTN_BACK'), 'BTN_BACK'].includes(text);
+    const isHome = [menuLabels.button(t('ar','BTN_HOME'), 'ar'), t('ar','BTN_HOME'), t('en','BTN_HOME'), 'BTN_HOME'].includes(text);
+    const findButton = menus => {
+      const items = menus.filter(m => m.parent_id === user?.current_menu_id &&
+        (isAdmin || m.is_hidden !== true));
+      const match = title => title && title.toLowerCase() === text.toLowerCase();
+      const names = menuLabels.labels(items, user.language);
+      return items.find(m => match(names.get(m.id))) ||
+        items.find(m => match(m.title_ar) || match(m.title_en));
+    };
+    let selected;
     let visibleMenus;
     // Filter before registration, activity tracking, notifications and forwarding.
     if (!isAdmin) {
@@ -277,7 +284,8 @@ class TelegramBotService {
           !['/changelanguage','/id','/myid'].includes(text)) {
         if (!user) return;
         visibleMenus = await dbHelper.getMenusByFaculty(this.facultyId);
-        if (!visibleMenus.some(matchesButton)) return;
+        selected = findButton(visibleMenus);
+        if (!selected) return;
       }
     }
 
@@ -396,7 +404,7 @@ class TelegramBotService {
       return this.sendMenu(chatId, null, user.language);
     }
 
-    if ((text === '/admin' || text === t('en', 'MSG_ADMIN_81') || text === t('ar', 'MSG_ADMIN_81') || text === t(user.language, 'MSG_ADMIN_81') || text === 'MSG_ADMIN_81') && isAdmin) {
+    if ((text === '/admin' || text === menuLabels.button(t('ar','MSG_ADMIN_81'), 'ar') || text === t('en', 'MSG_ADMIN_81') || text === t('ar', 'MSG_ADMIN_81') || text === t(user.language, 'MSG_ADMIN_81') || text === 'MSG_ADMIN_81') && isAdmin) {
       await dbHelper.setAdminState(this.facultyId, chatId, { action: 'admin_home' });
       await this.sendAdminHome(chatId, user.language);
       return;
@@ -434,7 +442,7 @@ class TelegramBotService {
 
     const currentMenuId = user.current_menu_id;
     const menus = visibleMenus ?? await dbHelper.getMenusByFaculty(this.facultyId);
-    const clickedMenu = menus.find(matchesButton);
+    const clickedMenu = selected || findButton(menus);
 
     if (clickedMenu) {
       await this.processMenuClick(chatId, user, clickedMenu, menus);
@@ -2315,6 +2323,7 @@ class TelegramBotService {
       }
     }
 
+    const names = menuLabels.labels(currentLevel, lang);
     const rowsMap = new Map();
     currentLevel.forEach(item => {
       const ri = item.row_index || 0;
@@ -2330,26 +2339,22 @@ class TelegramBotService {
       const maxButtonsPerRow = 3;
       for (let i = 0; i < rowItems.length; i += maxButtonsPerRow) {
         const chunk = rowItems.slice(i, i + maxButtonsPerRow);
-        const row = chunk.map(item => {
-          let title = lang === 'ar' ? item.title_ar : item.title_en;
-          if (isAdmin && item.is_hidden === true) title = `?? ` + title;
-          return { text: title };
-        });
+        const row = chunk.map(item => ({ text: names.get(item.id) }));
         keyboard.push(row);
       }
     });
 
     if (parentId !== null) {
-      const backRow = [{ text: t(lang, 'BTN_BACK') }];
+      const backRow = [{ text: menuLabels.button(t(lang, 'BTN_BACK'), lang) }];
       const pMenu = menus.find(m => m.id === parentId);
       if (pMenu && pMenu.parent_id !== null) {
-        backRow.push({ text: t(lang, 'BTN_HOME') });
+        backRow.push({ text: menuLabels.button(t(lang, 'BTN_HOME'), lang) });
       }
       keyboard.push(backRow);
     }
 
     if (isAdmin && parentId === null) {
-      keyboard.push([{ text: t(lang, 'MSG_ADMIN_81') }]);
+      keyboard.push([{ text: menuLabels.button(t(lang, 'MSG_ADMIN_81'), lang) }]);
     }
 
     const replyMarkup = keyboard.length > 0 ? {

@@ -52,7 +52,7 @@ test('language changes render the current menu without a duplicate welcome', asy
     const hint = sent[0].reply_markup.input_field_placeholder;
     assert.equal(hint, lang === 'ar' ? 'اضغط البدء وانتظر ٣٠ ث' : 'Tap Start, wait 30s');
     assert.ok(hint.length <= 22);
-    assert.equal(sent[0].reply_markup.keyboard[0][0].text, menu['title_' + lang]);
+    assert.equal(sent[0].reply_markup.keyboard[0][0].text, lang === 'ar' ? '\u200F📁 ملفات' : menu.title_en);
   }
   faculty.welcome_button_url = 'https://example.org';
   faculty.welcome_button_text = 'Link';
@@ -444,8 +444,21 @@ test('persistent user menus ignore unsolicited input before forwarding and prese
   registered=true;
   await send({text:'/start'});
   assert.equal(events.at(-1).reply_markup.is_persistent,true);
+  const displayed = events.at(-1).reply_markup.keyboard[0][0].text;
+  assert.equal(displayed,'\u200F📁 ملفات');
+  await send({text:displayed});
+  assert.equal(events.at(-1),2);
   await send({text:'ملفات'});
   assert.equal(events.at(-1),2);
+  menus.push({id:9,parent_id:null,title_ar:'روابط وتواصل📎'},
+             {id:8,parent_id:null,title_ar:'روابط وتواصل📞'});
+  await send({text:'/start'});
+  const choices = events.at(-1).reply_markup.keyboard.flat();
+  for (const [label,id] of [['🔗 روابط وتواصل',8],['🔗 روابط وتواصل (2)',9]]) {
+    const choice = choices.find(b=>b.text === '\u200F'+label);
+    await send({text:choice.text});
+    assert.equal(events.at(-1),id);
+  }
   await send({text:'بحث تشريح'});
   assert.equal(events.at(-1),'تشريح');
   admin=true;
@@ -453,4 +466,23 @@ test('persistent user menus ignore unsolicited input before forwarding and prese
   assert.equal(events.at(-1),'uploaded');
   await svc.sendMenu('42',null,'ar');
   assert.equal(events.at(-1).reply_markup.is_persistent,undefined);
+  assert.equal(events.at(-1).reply_markup.keyboard.at(-1)[0].text,'\u200F⚙️ لوحة تحكم المشرفين');
+});
+
+test('Arabic menu labels use one icon, RTL direction and distinct choices', () => {
+  const {button,labels} = require('./src/menu-labels');
+  for (const [raw,expected] of [
+    ['📚📚ملفات  كلية الطب البشري📚📚','📚 ملفات كلية الطب البشري'],
+    [' معلومات  جامعيّة 🏫','🏛️ معلومات جامعيّة'],
+    ['معلومات الكلية📝','📝 معلومات الكلية'],
+    ['روابط وتواصل 📞📎','🔗 روابط وتواصل'],
+    ['👩‍⚕️  سنة  1 📘','👩‍⚕️ سنة 1'],
+    ['🔙 عودة','🔙 عودة']
+  ]) {
+    const value = button(raw,'ar');
+    assert.equal(value,'\u200F'+expected);
+    assert.equal(button(value,'ar'),value);
+  }
+  const names = labels([{id:4,title_ar:'روابط وتواصل📞'},{id:7,title_ar:'روابط وتواصل📎'}],'ar');
+  assert.equal(names.get(7),'\u200F🔗 روابط وتواصل (2)');
 });
