@@ -2338,7 +2338,9 @@ class TelegramBotService {
       keyboard.push([{ text: t(lang, 'MSG_ADMIN_81') }]);
     }
 
-    const replyMarkup = keyboard.length > 0 ? { keyboard, resize_keyboard: true } : { remove_keyboard: true };
+    const replyMarkup = keyboard.length > 0 ? {
+      keyboard, resize_keyboard: true, input_field_placeholder: t(lang, 'MENU_INPUT_HINT')
+    } : { remove_keyboard: true };
 
     let res;
     if (inlineKeyboardMarkup) {
