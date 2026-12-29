@@ -2276,6 +2276,7 @@ class TelegramBotService {
 
     if (parentId === null) {
       promptText = lang === 'ar' ? (faculty.welcome_ar || 'مرحباً بك') : (faculty.welcome_en || 'Welcome');
+      promptText = promptText.trimEnd() + '\n\n' + t(lang, 'WELCOME_START_GUIDE');
       if (faculty.welcome_button_text && faculty.welcome_button_url) {
         inlineKeyboardMarkup = {
           inline_keyboard: [

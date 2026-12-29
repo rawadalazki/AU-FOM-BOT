@@ -44,9 +44,11 @@ test('language changes render the current menu without a duplicate welcome', asy
       from: {first_name: 'Test'}, message: {chat: {id: 42}, message_id: 7}});
     assert.equal(user.language, lang);
   }
+  const guide = {"ar":"👇 اضغط زر البدء\n⏳ وانتظر ٣٠ ثانية للتشغيل","en":"👇 Press Start\n⏳ Wait 30 seconds for the bot to start"};
+  const welcome = lang => faculty['welcome_' + lang] + '\n\n' + guide[lang];
   for (const lang of ['ar', 'en']) {
     await select(lang);
-    assert.deepEqual(sent.map(p => p.text), [faculty['welcome_' + lang]]);
+    assert.deepEqual(sent.map(p => p.text), [welcome(lang)]);
     const hint = sent[0].reply_markup.input_field_placeholder;
     assert.equal(hint, lang === 'ar' ? 'اضغط البدء وانتظر ٣٠ ث' : 'Tap Start, wait 30s');
     assert.ok(hint.length <= 22);
@@ -55,7 +57,7 @@ test('language changes render the current menu without a duplicate welcome', asy
   faculty.welcome_button_url = 'https://example.org';
   faculty.welcome_button_text = 'Link';
   await select('ar');
-  assert.equal(sent.filter(p => p.text === faculty.welcome_ar).length, 1);
+  assert.equal(sent.filter(p => p.text === welcome('ar')).length, 1);
   assert.equal(sent[0].reply_markup.inline_keyboard[0][0].url, faculty.welcome_button_url);
   assert.ok(sent[1].reply_markup.keyboard);
   user.current_menu_id = 2;
