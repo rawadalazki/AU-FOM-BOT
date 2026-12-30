@@ -22,7 +22,7 @@ async function processJob(job) {
       const stats = await delivery.measure(job, () =>
         bot.handleWebhookUpdate(faculty_id, payload, 'update-' + update_id));
       job.stats = stats;
-      if (attempts === 1) void monitor.onIncomingUpdate(faculty_id,payload)
+      if (attempts === 1) void monitor.onIncomingUpdate(faculty_id,payload,stats)
         .catch(()=>logger.warn('Monitor failed'));
     } catch (err) {
       logger.error({faculty_id, attempts}, 'Telegram delivery failed');

@@ -1,103 +1,61 @@
-const dbHelper = require('../../database');
+const db = require('../../database');
+const prefs = require('../notification-settings');
+const delivery = require('../delivery');
 
-class Monitor {
-  constructor() {}
-
-  getBotManager() {
-    if (!this.botManager) {
-      this.botManager = require('../../bot-manager');
-    }
-    return this.botManager;
-  }
-
-  onTelegramError(botManager, res) {
-    // console.log('[Monitor] Telegram Error:', res);
-  }
-
-  onUserBlocked(botManager, data) {
-    // console.log('[Monitor] User Blocked:', data);
-  }
-
-  onNewUser(botManager, user) {
-    // console.log('[Monitor] New User:', user);
-  }
-
-  async onIncomingUpdate(facultyId, update) {
-    try {
-      console.log('[Monitor] Update Received');
-
-      if (!facultyId || !update) return;
-
-      const faculty = await dbHelper.getFacultyById(facultyId);
-      if (!faculty) return;
-
-      if (!faculty.monitoring_enabled) return;
-      console.log('[Monitor] Monitoring Enabled');
-
-      const admins = await dbHelper.getAdminsByFaculty(facultyId);
-      const owner = admins.find(a => a.role === 'OWNER');
-      if (!owner) return;
-      const primaryAdminId = owner.chat_id;
-      const adminIds = admins.map(a => a.chat_id);
-
-      // Extract user info
-      let from = null;
-      let text = '';
-      
-      if (update.message) {
-        from = update.message.from;
-        text = update.message.text || update.message.caption || '';
-        if (!text) {
-          if (update.message.photo) text = '[Photo]';
-          else if (update.message.document) text = '[Document]';
-          else if (update.message.video) text = '[Video]';
-          else if (update.message.audio) text = '[Audio]';
-          else if (update.message.voice) text = '[Voice]';
-          else text = '[Other Media]';
-        }
-      } else if (update.callback_query) {
-        from = update.callback_query.from;
-        text = update.callback_query.data || '';
-      } else if (update.edited_message) {
-        from = update.edited_message.from;
-        text = update.edited_message.text || update.edited_message.caption || '[Edited Message]';
-      } else if (update.my_chat_member) {
-        // e.g. blocked/unblocked
-        from = update.my_chat_member.from;
-        text = '[Chat Member Status Change]';
-      } else {
-        // Other updates
-        return;
-      }
-
-      if (!from || from.is_bot) return;
-
-      const telegramId = from.id.toString();
-      // Ignore admins interacting with the bot
-      if (adminIds.includes(telegramId)) return;
-
-      console.log('[Monitor] Processing Message');
-
-      const username = from.username ? `@${from.username}` : 'N/A';
-      const lang = from.language_code || 'N/A';
-      const facultyName = faculty.name_en || faculty.slug || 'Unknown';
-
-      let notifyText = '';
-      if (text.trim() === '/start') {
-        notifyText = `🟢 New User\n\nUsername: ${username}\nID: ${telegramId}\nLanguage: ${lang}\nFaculty: ${facultyName}`;
-      } else {
-        notifyText = `💬 User Message\n\nUsername: ${username}\nID: ${telegramId}\nText: ${text}`;
-      }
-
-      console.log('[Monitor] Sending Alert');
-
-      await require('../delivery').enqueue(facultyId,'live','sendMessage',{
-        chat_id:primaryAdminId,text:notifyText.slice(0,4000),disable_notification:true
-      });
-    } catch (e) {
-      // Ignore silently as this is non-intrusive monitoring
-    }
-  }
+async function notify(id, from, type, content='') {
+  const faculty = await db.getFacultyById(id);
+  if (!faculty?.monitoring_enabled || !from || from.is_bot) return;
+  const mode = await prefs.mode(id);
+  if (mode!=='all' && mode!==type && !(mode==='events' && type!=='message')) return;
+  const admins=await db.getAdminsByFaculty(id);
+  const owner=admins.find(a=>a.role==='OWNER');
+  if (!owner || admins.some(a=>String(a.chat_id)===String(from.id))) return;
+  const title={new:'🟢 مستخدم جديد',blocked:'🚫 حظر المستخدم البوت',message:'💬 تفاعل'}[type];
+  const text=[title,from.username?'@'+from.username:'',String(from.id),content].filter(Boolean).join('\n');
+  await delivery.enqueue(id,'live','sendMessage',{chat_id:owner.chat_id,text:Array.from(text).slice(0,2000).join(''),disable_notification:true});
+}
+async function block(id,chat) {
+  const {rows}=await db.runQuery(`UPDATE bot_users SET is_blocked=true
+    WHERE faculty_id=$1 AND platform='telegram' AND chat_id=$2 AND is_blocked IS NOT TRUE
+    RETURNING username`,[id,String(chat)]);
+  if (rows.length) await notify(id,{id:chat,username:rows[0].username},'blocked');
+}
+async function onIncomingUpdate(id,update,stats={}) {
+  console.log('[Monitor] Update Received');
+  const msg=update.message || update.edited_message;
+  const from=msg?.from || update.callback_query?.from;
+  if (!from) return;
+  const text=msg?.text || msg?.caption || update.callback_query?.data ||
+    (msg?.document?'[ملف]':msg?.photo?'[صورة]':msg?.voice?'[صوت]':'[وسائط]');
+  return notify(id,from,stats.fresh?'new':'message',stats.fresh?'':text);
 }
 
-module.exports = new Monitor();
+// Keep the existing URL, token and pending updates. Do not replace external webhooks.
+async function syncSubscriptions() {
+  const base=process.env.WEBHOOK_URL?.replace(/\/$/,'');
+  if (!base || !process.env.WEBHOOK_SECRET) return;
+  const manager=require('../../bot-manager');
+  for(const f of await db.getFaculties()) {
+    if (!f.telegram_token || !f.bot_enabled) continue;
+    try {
+      const svc=await manager.getBotService(f.id);
+      const info=await svc.apiCall('getWebhookInfo',{});
+      const url=base+'/api/telegram/webhook/'+f.id;
+      if (!info.ok || info.result.url!==url) {
+        console.warn('[monitor] webhook unchanged',f.id);
+        continue;
+      }
+      const allowed=info.result.allowed_updates;
+      if (allowed?.length && !allowed.includes('my_chat_member')) {
+        const res=await svc.apiCall('setWebhook',{url,allowed_updates:[...allowed,'my_chat_member'],
+          max_connections:info.result.max_connections,drop_pending_updates:false,
+          secret_token:manager.getWebhookSecret(f.id)});
+        if (!res.ok) throw Error();
+        const check=await svc.apiCall('getWebhookInfo',{});
+        if (!check.ok || check.result.url!==url || !check.result.allowed_updates?.includes('my_chat_member')) throw Error();
+      }
+      console.info('[monitor] block events enabled',f.id);
+    } catch {console.warn('[monitor] could not verify block events',f.id);}
+  }
+}
+module.exports={onIncomingUpdate,block,syncSubscriptions};

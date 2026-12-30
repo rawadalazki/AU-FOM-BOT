@@ -1,14 +1,14 @@
 // Both the sender (including inline callbacks) and shared chat state must be serial.
 const keys = {
-  sender: p => `COALESCE(${p}payload #>> '{message,from,id}', ${p}payload #>> '{callback_query,from,id}')`,
-  chat: p => `COALESCE(${p}payload #>> '{message,chat,id}', ${p}payload #>> '{callback_query,message,chat,id}')`
+  sender: p => `COALESCE(${p}payload #>> '{message,from,id}', ${p}payload #>> '{callback_query,from,id}', ${p}payload #>> '{my_chat_member,from,id}')`,
+  chat: p => `COALESCE(${p}payload #>> '{message,chat,id}', ${p}payload #>> '{callback_query,message,chat,id}', ${p}payload #>> '{my_chat_member,chat,id}')`
 };
 
 const indexes = Object.entries(keys).flatMap(([name, key]) => [
-  `CREATE INDEX CONCURRENTLY IF NOT EXISTS inbox_${name}_pending
+  `CREATE INDEX CONCURRENTLY IF NOT EXISTS inbox_v2_${name}_pending
      ON telegram_inbox (faculty_id, (${key('')}), update_id) WHERE payload IS NOT NULL`,
   // Protect against a late, lower update_id arriving between two replicas' snapshots.
-  `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS inbox_${name}_running
+  `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS inbox_v2_${name}_running
      ON telegram_inbox (faculty_id, (${key('')})) WHERE lease_id IS NOT NULL`
 ]);
 

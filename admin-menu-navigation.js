@@ -55,15 +55,15 @@ class AdminMenuNavigation {
 
   static async sendAdminMenuDetails(botCtx, chatId, menuId, lang) {
     const menu = await dbHelper.getMenuById(menuId);
-    if (!menu) return;
+    if (!menu || menu.faculty_id!==botCtx.facultyId) return;
 
     const typeStr = menu.reply_type === 'submenu' ? (t(lang, 'MSG_ADMIN_85')) :
                     menu.reply_type === 'file' ? (t(lang, 'MSG_ADMIN_86')) :
                     (t(lang, 'MSG_ADMIN_87'));
 
     let txt = lang === 'ar' 
-      ? `<b>تفاصيل القائمة:</b>\n\nالعنوان: ${menu.title_ar}\nالنوع: ${typeStr}\nمعرف القائمة: <code>${menu.id}</code>`
-      : `<b>Menu Details:</b>\n\nTitle: ${menu.title_en}\nType: ${typeStr}\nMenu ID: <code>${menu.id}</code>`;
+      ? `<b>تفاصيل القائمة:</b>\n\nالعنوان: ${botCtx.escapeHTML(menu.title_ar||'')}\nالنوع: ${typeStr}\nمعرف القائمة: <code>${menu.id}</code>`
+      : `<b>Menu Details:</b>\n\nTitle: ${botCtx.escapeHTML(menu.title_en||'')}\nType: ${typeStr}\nMenu ID: <code>${menu.id}</code>`;
 
     const kb = [];
     
@@ -90,6 +90,7 @@ class AdminMenuNavigation {
 
     // Advanced options (Inline buttons, Move, Order)
     if (menu.inline_buttons) {
+      kb.push([{text:lang==='ar'?'✏️ تعديل زر شفاف':'✏️ Edit inline button',callback_data:'ib:'+menuId+':list'}]);
       kb.push([
         { text: t(lang, 'BTN_INLINE_BUTTONS'), callback_data: `admin_inline_${menuId}` },
         { text: t(lang, 'BTN_REMOVE_INLINE_BUTTONS'), callback_data: `admin_rminline_${menuId}` }

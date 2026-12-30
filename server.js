@@ -1636,6 +1636,7 @@ async function main() {
       if (sleptAt) logger.info('Resumed after idle shutdown');
       logger.info(`[Server] FOMbot server listening on port ${PORT}`);
       console.log('Server Ready');
+      void require('./src/monitoring/monitor').syncSubscriptions().catch(()=>logger.warn('Block event sync failed'));
     });
   } catch (err) {
     logger.error({ err }, '[Server] Fatal database initialization failure');

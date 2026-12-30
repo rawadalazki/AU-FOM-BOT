@@ -185,7 +185,7 @@ class TelegramBotService {
     
     const res = await this.apiCall('setWebhook', {
       url: webhookUrl,
-      allowed_updates: ['message', 'callback_query'],
+      allowed_updates: ['message', 'callback_query','my_chat_member'],
       secret_token: secret,
       drop_pending_updates: false
     });
@@ -215,6 +215,16 @@ class TelegramBotService {
     try {
 
 
+      if (update.my_chat_member) {
+        const change=update.my_chat_member;
+        if (change.chat?.type==='private') {
+          const chat=String(change.chat.id);
+          if (change.new_chat_member?.status==='kicked') await monitor.block(this.facultyId,chat);
+          else if (change.old_chat_member?.status==='kicked' && change.new_chat_member?.status==='member')
+            await dbHelper.updateUserActivity(this.facultyId,'telegram',chat);
+        }
+        return;
+      }
       if (update.message) {
           const m = update.message;
           let waiting;
@@ -327,13 +337,13 @@ class TelegramBotService {
         null
       );
       isNewUserRegistration = true;
-      monitor.onNewUser(this, message.from);
+      if (user.isNew !== false) delivery.count('fresh');
     } else {
 
       await dbHelper.updateUserActivity(this.facultyId, 'telegram', chatId);
     }
 
-    if (isNewUserRegistration) delivery.count('fresh');
+
     if ((faculty.bot_enabled === 0 || faculty.bot_maintenance_mode) && !isAdmin) {
       const disabledMsg = user.language === 'ar' 
         ? (faculty.disabled_message_ar || 'عذراً، البوت متوقف حالياً للصيانة والتحديثات.') 
@@ -625,6 +635,13 @@ class TelegramBotService {
     } catch(e) {}
 
     delivery.count('buttons');
+    if (data.startsWith('ib:') || data.startsWith('prefs:')) {
+      if (!isAdminQ || String(callbackQuery.from.id)!==chatId)
+        return this.apiCall('answerCallbackQuery',{callback_query_id:callbackQuery.id,text:t(lang,'ERR_NO_PERMISSION')});
+      await this.apiCall('answerCallbackQuery',{callback_query_id:callbackQuery.id}).catch(()=>{});
+      if (data.startsWith('ib:')) return require('./src/inline-editor').select(this,chatId,lang,data);
+      return require('./src/notification-settings').panel(this,chatId,lang,data.slice(6),callbackQuery.message.message_id);
+    }
     if (data.startsWith('btn_cmd_')) {
       const cmd = data.replace('btn_cmd_', '');
       const mockMessage = {
@@ -747,6 +764,10 @@ class TelegramBotService {
       // using global lang
       const action = data.split('_')[1];
       const menuId = parseInt(data.split('_')[2], 10);
+      if (['inline','rminline'].includes(action)) {
+        const m = await dbHelper.getMenuById(menuId);
+        if (!m || m.faculty_id!==this.facultyId || String(callbackQuery.from.id)!==chatId) return;
+      }
       const cancelKb = { keyboard: [[{ text: t(lang, 'MSG_ADMIN_2') }]], resize_keyboard: true };
 
       await this.apiCall('deleteMessage', { chat_id: chatId, message_id: callbackQuery.message.message_id }).catch(() => {});
@@ -788,13 +809,7 @@ class TelegramBotService {
         const m = t(lang, 'MSG_ADMIN_9');
         await this.apiCall('sendMessage', { chat_id: chatId, text: m, reply_markup: cancelKb });
       } else if (action === 'rminline') {
-        const menuBtn = await dbHelper.getMenuById(menuId);
-        if (menuBtn) {
-          await dbHelper.updateMenu(menuBtn.id, menuBtn.parent_id, menuBtn.title_en, menuBtn.title_ar, menuBtn.reply_type, menuBtn.reply_content_en, menuBtn.reply_content_ar, menuBtn.file_name, menuBtn.telegram_file_id, menuBtn.mime_type, menuBtn.file_size, menuBtn.sort_order, menuBtn.row_index, null);
-          await this.apiCall('sendMessage', { chat_id: chatId, text: t(lang, 'MSG_INLINE_BUTTONS_REMOVED') });
-          const adminNavRep = require('./admin-menu-navigation');
-          await adminNavRep.sendAdminMenuDetails(this, chatId, menuBtn.id, lang);
-        }
+        return require('./src/inline-editor').select(this,chatId,lang,'ib:'+menuId+':clear');
       } else if (action === 'move') {
         await dbHelper.setAdminState(this.facultyId, chatId, { action: 'awaiting_move_dest', menuId });
         const m = t(lang, 'MSG_ADMIN_10');
@@ -891,8 +906,7 @@ class TelegramBotService {
       const allowedRoles = AdminRoutes[actionId].roles;
       if (!allowedRoles.includes(role)) {
         console.warn('[SECURITY] Denied Attempt', { 
-          chatId, 
-          username: message.from.username, 
+
           role, 
           actionId, 
           timestamp: new Date() 
@@ -1137,13 +1151,7 @@ class TelegramBotService {
           await this.apiCall('sendMessage', { chat_id: chatId, text: roleTitle, reply_markup: { keyboard, resize_keyboard: true } });
           await dbHelper.setAdminState(this.facultyId, chatId, { action: isDeputy ? 'admin_manage_deputies_menu' : 'admin_manage_admins_menu' });
         } else if (actionId === 'admin_monitoring') {
-          const keyboard = [
-            [{ text: t(lang, 'BTN_ENABLE_MONITORING') }],
-            [{ text: t(lang, 'BTN_DISABLE_MONITORING') }],
-            [{ text: t(lang, 'BTN_BACK') }]
-          ];
-          await this.apiCall('sendMessage', { chat_id: chatId, text: t(lang, 'BTN_MONITORING') + ':', reply_markup: { keyboard, resize_keyboard: true } });
-          await dbHelper.setAdminState(this.facultyId, chatId, { action: 'admin_monitoring_menu' });
+          return require('./src/notification-settings').panel(this,chatId,lang);
         } else if (actionId === 'toggle_maintenance_on') {
           await dbHelper.updateFacultyMaintenanceMode(this.facultyId, true);
           await this.apiCall('sendMessage', { chat_id: chatId, text: t(lang, 'MSG_MAINTENANCE_ENABLED') });
@@ -1769,43 +1777,10 @@ class TelegramBotService {
         break;
       }
 
-      case 'awaiting_inline_btn_ar': {
-        const menuBtn = await dbHelper.getMenuById(state.menuId);
-        if (text === '/clear') {
-          await dbHelper.updateMenu(menuBtn.id, menuBtn.parent_id, menuBtn.title_en, menuBtn.title_ar, menuBtn.reply_type, menuBtn.reply_content_en, menuBtn.reply_content_ar, menuBtn.file_name, menuBtn.telegram_file_id, menuBtn.mime_type, menuBtn.file_size, menuBtn.sort_order, menuBtn.row_index, null);
-          await dbHelper.setAdminState(this.facultyId, chatId, { action: 'managing_menus', currentMenuId: menuBtn.parent_id, viewingMenuDetailsId: menuBtn.id });
-          await this.apiCall('sendMessage', { chat_id: chatId, text: t(lang, 'MSG_ADMIN_70') });
-          const adminNavRep = require('./admin-menu-navigation');
-          await adminNavRep.sendAdminMenuDetails(this, chatId, menuBtn.id, lang);
-          break;
-        }
-        
-        let bTitleAr = '';
-        let bUrl = '';
-        
-        if (text.includes('-')) {
-          const btnParts = text.split('-');
-          bTitleAr = btnParts[0].trim();
-          bUrl = btnParts.slice(1).join('-').trim();
-        } else {
-          bTitleAr = text.trim();
-          bUrl = text.trim();
-        }
-        
-        // No validation needed here, it will be mapped correctly at render time
-        
-        const bTitleEn = await this.translateArToEn(bTitleAr);
-        const currentBtns = menuBtn.inline_buttons ? JSON.parse(menuBtn.inline_buttons) : [];
-        currentBtns.push({ text_ar: bTitleAr, text_en: bTitleEn, url: bUrl });
-        
-        await dbHelper.updateMenu(menuBtn.id, menuBtn.parent_id, menuBtn.title_en, menuBtn.title_ar, menuBtn.reply_type, menuBtn.reply_content_en, menuBtn.reply_content_ar, menuBtn.file_name, menuBtn.telegram_file_id, menuBtn.mime_type, menuBtn.file_size, menuBtn.sort_order, menuBtn.row_index, JSON.stringify(currentBtns));
-        await dbHelper.setAdminState(this.facultyId, chatId, { action: 'managing_menus', currentMenuId: menuBtn.parent_id, viewingMenuDetailsId: menuBtn.id });
-        await this.apiCall('sendMessage', { chat_id: chatId, text: t(lang, 'MSG_ADMIN_71') });
-        const adminNavRep = require('./admin-menu-navigation');
-        await adminNavRep.sendAdminMenuDetails(this, chatId, menuBtn.id, lang);
-        break;
-      }
-      
+      case 'inline_field':
+      case 'awaiting_inline_btn_ar':
+        return require('./src/inline-editor').save(this,chatId,lang,state,text);
+
       default:
         // Clear state if stuck
         await dbHelper.deleteAdminState(this.facultyId, chatId);
@@ -2388,11 +2363,10 @@ class TelegramBotService {
         if (recentDeletes.size>4096) recentDeletes.delete(recentDeletes.keys().next().value);
       }
       if (!res.ok) {
-        monitor.onTelegramError(this, res);
+
         if (res.error_code === 403 && payload && payload.chat_id) {
           const dbHelper = require('./database');
-          await dbHelper.blockBotUser(this.facultyId, 'telegram', payload.chat_id.toString());
-          monitor.onUserBlocked(this, { chat_id: payload.chat_id });
+          if (/blocked by the user/i.test(res.description||'')) await monitor.block(this.facultyId,String(chat)).catch(()=>console.warn('Block status unavailable'));
         }
         if (res.error_code === 429 && chat != null) {
           const seconds = Math.max(1,Number(res.parameters?.retry_after)||1);

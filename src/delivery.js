@@ -1,3 +1,4 @@
+const prefs = require('./notification-settings');
 const db = require('../database');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { createHash } = require('node:crypto');
@@ -106,12 +107,12 @@ async function report() {
     GROUP BY 1,2 ORDER BY 2 LIMIT 100`);
   for (const r of rows) {
     const id = r.faculty_id, end = (+r.slot+1)*duration;
-    const chat = await owner(id);
-    if (!chat) continue;
+    const chats = await prefs.enabled(id) ? await prefs.recipients(id) : [];
+    const faculty = await db.getFacultyById(id);
     const {rows:[q]} = await run('SELECT count(*) AS pending FROM telegram_inbox WHERE faculty_id=$1 AND payload IS NOT NULL',[id]);
     const time = stamp => new Date(stamp*1000).toISOString().slice(11,16);
     const text = [
-      '📊 نشاط البوت • '+time(end-duration)+' – '+time(end)+' UTC',
+      '📊 نشاط البوت • '+(faculty?.name_ar || faculty?.name_en || 'نشاط البوت')+' • '+time(end-duration)+' – '+time(end)+' UTC',
       '👥 المستخدمون النشطون: '+r.users,
       '🆕 المستخدمون الجدد: '+r.fresh,
       '📥 التحديثات: '+r.total,
@@ -121,7 +122,8 @@ async function report() {
       '📥 قيد المعالجة حالياً: '+q.pending,
       '⚠️ أخطاء الإرسال والمعالجة: '+r.errors
     ].join('\n');
-    await enqueue(id,'summary','sendMessage',{chat_id:chat,text,disable_notification:true},0,'summary:'+id+':'+r.slot);
+    for (const chat of chats)
+      await enqueue(id,'summary','sendMessage',{chat_id:chat,text,disable_notification:true},0,'summary:'+id+':'+r.slot+':'+chat);
     await run('UPDATE bot_activity SET reported=true WHERE faculty_id=$1 AND finished>=to_timestamp($2) AND finished<to_timestamp($3)',[id,end-duration,end]);
   }
   await run("DELETE FROM bot_activity WHERE finished<now()-interval '24 hours'");
@@ -144,7 +146,9 @@ async function deliver(row) {
   if (wait) return retry(row,wait);
   let result;
   try {
-    if (kind!=='reply' && String(await owner(id))!==chat) return finish(row);
+    if (kind==='summary') {
+      if (!await prefs.enabled(id) || !(await prefs.recipients(id)).includes(chat)) return finish(row);
+    } else if (kind!=='reply' && String(await owner(id))!==chat) return finish(row);
     if (kind==='live') {
       const fac = await db.getFacultyById(id);
       if (!fac?.monitoring_enabled || Date.now()-new Date(row.created).getTime()>60000) return finish(row);
