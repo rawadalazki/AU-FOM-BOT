@@ -258,7 +258,7 @@ test('local integration', async t => {
     await panel('no','13'); assert.equal(await prefs.enabled(id),true);
     await panel('no','12'); assert.equal(await prefs.enabled(id),false);
     await panel('yes'); assert.equal(await prefs.enabled(id),true);
-    const msg={message:{from:{id:99},text:'/start'}};
+    const msg={message:{from:{id:99,first_name:'أحمد',last_name:'علي',username:'example_student'},text:'/start'}};
     const live=async()=> (await sql("SELECT * FROM bot_outbox WHERE faculty_id=$1 AND kind='live'")).rows;
     await panel('new'); await monitor.onIncomingUpdate(id,msg,{fresh:1});
     assert.equal((await live()).length,0);
@@ -274,6 +274,16 @@ test('local integration', async t => {
     assert.equal((await live()).length,0);
     await panel('all'); await monitor.onIncomingUpdate(id,msg,{});
     assert.equal((await live()).length,1);
+    const notice=(await live())[0].body;
+    assert.equal(notice.chat_id,'11');
+    assert.match(notice.text,/أحمد علي/);
+    assert.match(notice.text,/@example_student/);
+    assert.match(notice.text,/المعرّف: 99/);
+    assert.match(notice.text,/المحتوى: \/start/);
+    await monitor.onIncomingUpdate(id,{callback_query:{from:{id:98,first_name:'سارة'},data:'lang_ar'}});
+    const noHandle=(await live()).find(r=>r.body.text.includes('سارة')).body;
+    assert.match(noHandle.text,/لا يوجد اسم مستخدم/);
+    assert.match(noHandle.text,/المعرّف: 98/);
     await panel('stop'); assert.equal((await live()).length,0);
     assert.equal(await prefs.enabled(id),true);
     await sql("DELETE FROM faculties WHERE id=$1");

@@ -11,14 +11,18 @@ async function notify(id, from, type, content='') {
   const owner=admins.find(a=>a.role==='OWNER');
   if (!owner || admins.some(a=>String(a.chat_id)===String(from.id))) return;
   const title={new:'🟢 مستخدم جديد',blocked:'🚫 حظر المستخدم البوت',message:'💬 تفاعل'}[type];
-  const text=[title,from.username?'@'+from.username:'',String(from.id),content].filter(Boolean).join('\n');
+  const name=[from.first_name,from.last_name].filter(Boolean).join(' ')
+    .replace(/\p{Bidi_Control}/gu,'').replace(/\s+/gu,' ').trim();
+  const account=from.username ? '@'+from.username : 'لا يوجد اسم مستخدم';
+  const text=[title,'👤 الاسم: '+(name || 'غير متاح'),'🔗 الحساب: '+account,
+    '🆔 المعرّف: '+from.id,content && '💬 المحتوى: '+content].filter(Boolean).join('\n');
   await delivery.enqueue(id,'live','sendMessage',{chat_id:owner.chat_id,text:Array.from(text).slice(0,2000).join(''),disable_notification:true});
 }
-async function block(id,chat) {
+async function block(id,chat,profile) {
   const {rows}=await db.runQuery(`UPDATE bot_users SET is_blocked=true
     WHERE faculty_id=$1 AND platform='telegram' AND chat_id=$2 AND is_blocked IS NOT TRUE
-    RETURNING username`,[id,String(chat)]);
-  if (rows.length) await notify(id,{id:chat,username:rows[0].username},'blocked');
+    RETURNING id`,[id,String(chat)]);
+  if (rows.length) await notify(id,{...profile,id:chat},'blocked');
 }
 async function onIncomingUpdate(id,update,stats={}) {
   console.log('[Monitor] Update Received');

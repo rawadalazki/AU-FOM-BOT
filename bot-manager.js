@@ -219,7 +219,7 @@ class TelegramBotService {
         const change=update.my_chat_member;
         if (change.chat?.type==='private') {
           const chat=String(change.chat.id);
-          if (change.new_chat_member?.status==='kicked') await monitor.block(this.facultyId,chat);
+          if (change.new_chat_member?.status==='kicked') await monitor.block(this.facultyId,chat,change.chat);
           else if (change.old_chat_member?.status==='kicked' && change.new_chat_member?.status==='member')
             await dbHelper.updateUserActivity(this.facultyId,'telegram',chat);
         }
