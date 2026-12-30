@@ -52,7 +52,7 @@ test('language changes render the current menu without a duplicate welcome', asy
     const hint = sent[0].reply_markup.input_field_placeholder;
     assert.equal(hint, lang === 'ar' ? 'اضغط البدء وانتظر ٣٠ ث' : 'Tap Start, wait 30s');
     assert.ok(hint.length <= 22);
-    assert.equal(sent[0].reply_markup.keyboard[0][0].text, lang === 'ar' ? '\u200F📁 ملفات' : menu.title_en);
+    assert.equal(sent[0].reply_markup.keyboard[0][0].text, lang === 'ar' ? '\u200F📁 ملفات' : '\u200E📁 Files');
   }
   faculty.welcome_button_url = 'https://example.org';
   faculty.welcome_button_text = 'Link';
@@ -417,13 +417,13 @@ test('local integration', async t => {
   });
 });
 test('persistent user menus ignore unsolicited input before forwarding and preserve admin uploads', async t => {
-  let admin = false, registered = true;
+  let admin = false, registered = true, language = 'ar';
   const faculty = {id: 1, telegram_token:'mock', welcome_ar:'مرحبا', forward_user_messages:true};
   const menus = [{id:2,parent_id:null,title_ar:'ملفات',title_en:'Files'},
-    {id:3,parent_id:null,title_ar:'مخفي',is_hidden:true}];
+    {id:3,parent_id:null,title_ar:'مخفي',title_en:'Hidden',is_hidden:true}];
   const events = [];
   t.mock.method(db,'getFacultyById',async()=>faculty);
-  t.mock.method(db,'getBotUser',async()=>registered ? {id:1,language:'ar',current_menu_id:null} : null);
+  t.mock.method(db,'getBotUser',async()=>registered ? {id:1,language,current_menu_id:null} : null);
   t.mock.method(db,'getAdminRole',async()=>admin ? 'OWNER' : null);
   t.mock.method(db,'getAdminState',async()=>admin ? {action:'upload'} : null);
   t.mock.method(db,'getMenusByFaculty',async()=>menus);
@@ -450,6 +450,20 @@ test('persistent user menus ignore unsolicited input before forwarding and prese
   assert.equal(events.at(-1),2);
   await send({text:'ملفات'});
   assert.equal(events.at(-1),2);
+  language = 'en';
+  await send({text:'/start'});
+  const english = events.at(-1).reply_markup.keyboard[0][0].text;
+  assert.equal(english,'\u200E📁 Files');
+  for (const text of [english,'Files']) {
+    await send({text});
+    assert.equal(events.at(-1),2);
+  }
+  t.mock.method(svc,'handleBackNavigation',async()=>events.push('back'));
+  await send({text:'\u200E🔙 Back'});
+  assert.equal(events.at(-1),'back');
+  await send({text:'\u200E🏠 Home'});
+  assert.equal(events.at(-1).reply_markup.keyboard[0][0].text,english);
+  language = 'ar';
   menus.push({id:9,parent_id:null,title_ar:'روابط وتواصل📎'},
              {id:8,parent_id:null,title_ar:'روابط وتواصل📞'});
   await send({text:'/start'});
@@ -485,4 +499,23 @@ test('Arabic menu labels use one icon, RTL direction and distinct choices', () =
   }
   const names = labels([{id:4,title_ar:'روابط وتواصل📞'},{id:7,title_ar:'روابط وتواصل📎'}],'ar');
   assert.equal(names.get(7),'\u200F🔗 روابط وتواصل (2)');
+});
+
+test('English keyboard uses LTR, single emoji, stable labels and clean spaces', () => {
+  const {button,labels} = require('./src/menu-labels');
+  for (const [raw,expected] of [
+    ['📚📚Faculty of  Medicine Files 📚','📚 Faculty of Medicine Files'],
+    ['\u200FUniversity Information 🏫','🏛️ University Information'],
+    ['Faculty Information📝','📝 Faculty Information'],
+    [' Links & Contact 📞📎','🔗 Links & Contact'],
+    ['🛠️ Admin Panel','⚙️ Admin Panel'],
+    ['👩‍⚕️  Year   2 📘','👩‍⚕️ Year 2']
+  ]) {
+    const value = button(raw,'en');
+    assert.equal(value,'\u200E'+expected);
+    assert.equal(button(value,'en'),value);
+  }
+  const names = labels([{id:7,title_en:'Links & Contact📎'},{id:4,title_en:'Links & Contact📞'}],'en');
+  assert.equal(names.get(7),'\u200E🔗 Links & Contact (2)');
+  assert.equal(button('Hidden','en',true),'\u200E🙈 Hidden');
 });

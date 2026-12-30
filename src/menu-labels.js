@@ -1,4 +1,13 @@
 const icons = new Map([
+  ['faculty of medicine files', '📚'],
+  ['faculty of human medicine files', '📚'],
+  ['university information', '🏛️'],
+  ['faculty information', '📝'],
+  ['college information', '📝'],
+  ['links and contact', '🔗'],
+  ['links and communication', '🔗'],
+  ['links & contact', '🔗'],
+  ['admin panel', '⚙️'],
   ['ملفات كلية الطب البشري', '📚'],
   ['معلومات جامعية', '🏛️'],
   ['معلومات الكلية', '📝'],
@@ -7,7 +16,6 @@ const icons = new Map([
 ]);
 
 function button(title, lang, hidden = false) {
-  if (lang !== 'ar') return hidden ? '?? ' + title : title;
   const emojis = [];
   const label = (title || '').replace(/\p{Bidi_Control}/gu, '')
     .replace(/\p{RGI_Emoji}|\p{Extended_Pictographic}\uFE0F?/gv, icon => {
@@ -15,8 +23,8 @@ function button(title, lang, hidden = false) {
       return ' ';
     }).replace(/\s+/gu, ' ').trim();
   const key = label.normalize('NFC').replace(/[\u0640\u064B-\u065F]/gu, '');
-  const icon = hidden ? '🙈' : icons.get(key) || emojis[0] || '📁';
-  return '\u200F' + icon + (label ? ' ' + label : '');
+  const icon = hidden ? '🙈' : icons.get(key.toLowerCase()) || emojis[0] || '📁';
+  return (lang === 'ar' ? '\u200F' : '\u200E') + icon + (label ? ' ' + label : '');
 }
 
 // A Telegram reply keyboard returns the displayed text, not an item ID.
@@ -27,11 +35,9 @@ function labels(items, lang) {
     const title = lang === 'ar' ? item.title_ar : item.title_en;
     const base = button(title, lang, item.is_hidden === true);
     let value = base;
-    if (lang === 'ar') {
-      let n = 1;
-      while (seen.has(value)) value = base + ' (' + (++n) + ')';
-      seen.add(value);
-    }
+    let n = 1;
+    while (seen.has(value)) value = base + ' (' + (++n) + ')';
+    seen.add(value);
     result.set(item.id, value);
   }
   return result;

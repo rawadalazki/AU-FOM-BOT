@@ -265,8 +265,12 @@ class TelegramBotService {
     const isAdmin = !!(await dbHelper.getAdminRole(faculty.id, chatId));
     const isStart = text === '/start' || text.startsWith('/start ');
     const isSearch = ['/search ', 'بحث ', 'ابحث '].some(prefix => text.startsWith(prefix));
-    const isBack = [menuLabels.button(t('ar','BTN_BACK'), 'ar'), '/back', t('ar','BTN_BACK'), t('en','BTN_BACK'), 'BTN_BACK'].includes(text);
-    const isHome = [menuLabels.button(t('ar','BTN_HOME'), 'ar'), t('ar','BTN_HOME'), t('en','BTN_HOME'), 'BTN_HOME'].includes(text);
+    const isMenuAction = key => text === key || ['ar','en'].some(lang => {
+      const original = t(lang, key);
+      return text === original || text === menuLabels.button(original, lang);
+    });
+    const isBack = text === '/back' || isMenuAction('BTN_BACK');
+    const isHome = isMenuAction('BTN_HOME');
     const findButton = menus => {
       const items = menus.filter(m => m.parent_id === user?.current_menu_id &&
         (isAdmin || m.is_hidden !== true));
@@ -404,7 +408,7 @@ class TelegramBotService {
       return this.sendMenu(chatId, null, user.language);
     }
 
-    if ((text === '/admin' || text === menuLabels.button(t('ar','MSG_ADMIN_81'), 'ar') || text === t('en', 'MSG_ADMIN_81') || text === t('ar', 'MSG_ADMIN_81') || text === t(user.language, 'MSG_ADMIN_81') || text === 'MSG_ADMIN_81') && isAdmin) {
+    if (isAdmin && (text === '/admin' || isMenuAction('MSG_ADMIN_81'))) {
       await dbHelper.setAdminState(this.facultyId, chatId, { action: 'admin_home' });
       await this.sendAdminHome(chatId, user.language);
       return;
