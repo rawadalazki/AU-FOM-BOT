@@ -277,13 +277,21 @@ test('local integration', async t => {
     const notice=(await live())[0].body;
     assert.equal(notice.chat_id,'11');
     assert.match(notice.text,/أحمد علي/);
+    function checkProfile(body,name,id) {
+      const [link]=body.entities;
+      assert.equal(link.type,'text_link');
+      assert.equal(link.url,'tg://user?id='+id);
+      assert.equal(body.text.slice(link.offset,link.offset+link.length),name);
+    }
+    checkProfile(notice,'أحمد علي',99);
     assert.match(notice.text,/@example_student/);
     assert.match(notice.text,/المعرّف: 99/);
     assert.match(notice.text,/المحتوى: \/start/);
-    await monitor.onIncomingUpdate(id,{callback_query:{from:{id:98,first_name:'سارة'},data:'lang_ar'}});
+    await monitor.onIncomingUpdate(id,{callback_query:{from:{id:98,first_name:'سارة 🌸 <&>'},data:'lang_ar'}});
     const noHandle=(await live()).find(r=>r.body.text.includes('سارة')).body;
     assert.match(noHandle.text,/لا يوجد اسم مستخدم/);
     assert.match(noHandle.text,/المعرّف: 98/);
+    checkProfile(noHandle,'سارة 🌸 <&>',98);
     await panel('stop'); assert.equal((await live()).length,0);
     assert.equal(await prefs.enabled(id),true);
     await sql("DELETE FROM faculties WHERE id=$1");

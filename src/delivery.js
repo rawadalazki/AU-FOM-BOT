@@ -156,6 +156,11 @@ async function deliver(row) {
     const bot = await require('../bot-manager').getBotService(id);
     if (!bot) return finish(row);
     result = await bot._rawApiCall(method,body);
+    if (kind==='live' && result.error_code===400 && body.entities?.length) {
+      // Preserve the notice if Telegram refuses the profile mention.
+      const {entities,...plain}=body;
+      result = await bot._rawApiCall(method,plain);
+    }
   } catch {
     result = {error_code:503};
   }

@@ -14,9 +14,16 @@ async function notify(id, from, type, content='') {
   const name=[from.first_name,from.last_name].filter(Boolean).join(' ')
     .replace(/\p{Bidi_Control}/gu,'').replace(/\s+/gu,' ').trim();
   const account=from.username ? '@'+from.username : 'لا يوجد اسم مستخدم';
-  const text=[title,'👤 الاسم: '+(name || 'غير متاح'),'🔗 الحساب: '+account,
+  const prefix=title+'\n👤 الاسم: ';
+  const display=name || (from.username ? account : 'فتح الحساب');
+  const text=[prefix+display,'🔗 الحساب: '+account,
     '🆔 المعرّف: '+from.id,content && '💬 المحتوى: '+content].filter(Boolean).join('\n');
-  await delivery.enqueue(id,'live','sendMessage',{chat_id:owner.chat_id,text:Array.from(text).slice(0,2000).join(''),disable_notification:true});
+  // Telegram measures entity offsets and lengths in UTF-16 code units, like JS strings.
+  const entities=/^[1-9]\d*$/.test(String(from.id)) ? [{
+    type:'text_link',offset:prefix.length,length:display.length,url:'tg://user?id='+from.id
+  }] : [];
+  await delivery.enqueue(id,'live','sendMessage',{chat_id:owner.chat_id,
+    text:Array.from(text).slice(0,2000).join(''),entities,disable_notification:true});
 }
 async function block(id,chat,profile) {
   const {rows}=await db.runQuery(`UPDATE bot_users SET is_blocked=true
