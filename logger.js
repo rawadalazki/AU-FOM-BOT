@@ -11,6 +11,8 @@ const logger = pino({
   transport,
   redact: {
     paths: [
+      'chat_id','chatId','userId','username','text','payload','update','body','request',
+      'err.message','err.stack','err.detail','err.query','err.config','err.request','err.response',
       'telegram_token', 
       'secret_token',
       'password',

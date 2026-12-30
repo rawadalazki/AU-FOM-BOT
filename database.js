@@ -444,6 +444,7 @@ async function _initDb() {
   for (const q of alterQueries) {
     await safeInitQuery(q).catch(e => logger.warn(`[DB Migration] Note: ${e.message}`));
   }
+  await require('./src/delivery').init();
 
   // Match the dashboard's order and keep processed inbox rows out of the worker index.
   for (const index of [

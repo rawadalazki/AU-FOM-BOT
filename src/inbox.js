@@ -1,3 +1,4 @@
+const delivery = require('./delivery');
 const db = require('../database');
 const bot = require('../bot-manager');
 const monitor = require('./monitoring/monitor');
@@ -18,16 +19,14 @@ async function processJob(job) {
   heartbeat.unref();
   try {
     try {
-      const monitoring = attempts === 1
-        ? monitor.onIncomingUpdate(faculty_id, payload).catch(err => logger.warn({err}, 'Monitor failed'))
-        : Promise.resolve();
-      try {
-        await bot.handleWebhookUpdate(faculty_id, payload, 'update-' + update_id);
-      } finally {
-        await monitoring;
-      }
+      const stats = await delivery.measure(job, () =>
+        bot.handleWebhookUpdate(faculty_id, payload, 'update-' + update_id));
+      job.stats = stats;
+      if (attempts === 1) void monitor.onIncomingUpdate(faculty_id,payload)
+        .catch(()=>logger.warn('Monitor failed'));
     } catch (err) {
-      logger.error({err, faculty_id, update_id, attempts}, 'Telegram delivery failed');
+      logger.error({faculty_id, attempts}, 'Telegram delivery failed');
+      if (attempts >= 3) void delivery.alert(faculty_id,'فشل معالجة تحديث بشكل متكرر').catch(()=>{});
       await db.runQuery(`UPDATE telegram_inbox SET lease_id=NULL,
         available_at=now()+$4 * interval '1 second' ${where}`, [...owner, 2 ** attempts]);
       return;
@@ -35,8 +34,10 @@ async function processJob(job) {
     // Retry an acknowledgement independently, without repeating the bot handler.
     for (let i=0; ; i++) {
       try {
-        const result = await db.runQuery(`UPDATE telegram_inbox SET payload=NULL,
-          lease_id=NULL,available_at=now() ${where}`, owner);
+        const result = await db.runQuery(`WITH ack AS (UPDATE telegram_inbox SET payload=NULL,
+          lease_id=NULL,available_at=now() ${where} RETURNING faculty_id,update_id)
+          INSERT INTO bot_activity(faculty_id,update_id,stats) SELECT faculty_id,update_id,$4::jsonb FROM ack
+          ON CONFLICT DO NOTHING`, [...owner,JSON.stringify(job.stats)]);
         if (!result.rowCount) logger.warn({faculty_id, update_id}, 'Inbox lease no longer owned');
         return;
       } catch (err) {

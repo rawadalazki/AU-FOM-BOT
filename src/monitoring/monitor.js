@@ -91,27 +91,9 @@ class Monitor {
 
       console.log('[Monitor] Sending Alert');
 
-      const botService = await this.getBotManager().getBotService(facultyId);
-      
-      await botService.apiCall('sendMessage', {
-        chat_id: primaryAdminId,
-        text: notifyText
+      await require('../delivery').enqueue(facultyId,'live','sendMessage',{
+        chat_id:primaryAdminId,text:notifyText.slice(0,4000),disable_notification:true
       });
-
-      console.log('[Monitor] Alert Sent');
-
-      if (update.message) {
-        try {
-          await botService.apiCall('forwardMessage', {
-            chat_id: primaryAdminId,
-            from_chat_id: update.message.chat.id,
-            message_id: update.message.message_id
-          });
-        } catch (fErr) {
-          console.log('[Monitor] Forward failed');
-        }
-      }
-
     } catch (e) {
       // Ignore silently as this is non-intrusive monitoring
     }

@@ -26,6 +26,26 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   loadAdmins();
+  const refresh = document.getElementById('refreshDelivery');
+  async function loadDelivery() {
+    const stats = document.getElementById('deliveryStats');
+    refresh.disabled = true;
+    try {
+      const response = await fetch('/metrics',{cache:'no-store'});
+      if (!response.ok) throw Error();
+      const values = Object.fromEntries((await response.text()).trim().split('\n').map(line=>line.split(' ')));
+      stats.textContent = 'Pending now: '+values.fombot_inbox_pending+
+        ' · Outgoing now: '+values.fombot_outbox_pending+
+        ' · Avg. processing: '+values.fombot_processing_ms_15m+' ms'+
+        ' · Active users: '+values.fombot_active_users_15m+
+        ' · Errors: '+values.fombot_errors_15m;
+    } catch { stats.textContent = 'Metrics unavailable'; }
+    finally { refresh.disabled = false; }
+  }
+  if (refresh) {
+    refresh.addEventListener('click',loadDelivery);
+    void loadDelivery();
+  }
 
   document.getElementById('logoutBtn').addEventListener('click', async () => {
     await fetch('/api/auth/logout', { method: 'POST' });

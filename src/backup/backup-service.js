@@ -338,6 +338,10 @@ class BackupService {
         await client.query('CREATE TEMP TABLE saved_members ON COMMIT DROP AS SELECT * FROM public.bot_memberships');
         targets.push('bot_memberships');
       }
+      await client.query('LOCK TABLE bot_outbox IN ACCESS EXCLUSIVE MODE');
+      if ((await client.query("SELECT 1 FROM bot_outbox WHERE kind<>'done' LIMIT 1")).rows.length)
+        throw new Error('Drain pending Telegram deliveries before restoring');
+      targets.push('bot_activity','bot_outbox');
       await client.query('TRUNCATE ' + targets.join(', ') + ' RESTART IDENTITY');
       for (const table of tablesRestored) {
         if (table === 'admin_sessions') continue;

@@ -128,6 +128,16 @@ function appendSystemMetrics(ctx) {
  */
 async function reportRuntimeError(errorContext) {
   try {
+    // Never persist arbitrary request bodies, chat identifiers or user history.
+    const source = errorContext;
+    errorContext = {};
+    for (const field of ['Severity','Faculty_ID','Error_Type','Function_Name','File_Name','Operation','Line_Number']) {
+      if (source[field] !== undefined) errorContext[field] = source[field];
+    }
+    errorContext.Severity = determineSeverity(source);
+    errorContext.Error_Message = String(source.Error_Type || 'Runtime error').slice(0,80);
+    errorContext.Stack_Trace = String(source.Stack_Trace || '').split('\n')
+      .filter(line => /^\s+at /.test(line) && !line.includes('://')).slice(0,8).join('\n');
     appendSystemMetrics(errorContext);
     
     // Parse stack trace for source/line
@@ -193,13 +203,17 @@ async function reportRuntimeError(errorContext) {
       logId = res.rows[0].id;
     }
 
+    if (severity === 'CRITICAL') {
+      await sendAggregatedReport(logId);
+      return;
+    }
     if (isFirst && errorContext.Faculty_ID && !activeTimers.has(logId)) {
       const timer = setTimeout(() => sendAggregatedReport(logId), 60000);
       timer.unref();
       activeTimers.set(logId, timer);
     }
   } catch (e) {
-    console.error('CRITICAL: Failed to log runtime error to DB', e);
+    console.error('CRITICAL: Failed to log runtime error to DB');
   }
 }
 
@@ -215,74 +229,14 @@ async function sendAggregatedReport(logId) {
 
     if (rows.length === 0) return; // Already sent or deleted
     const log = rows[0];
-    const ctx = log.full_context;
+    if (log.severity !== 'CRITICAL') return;
+    const ids = log.faculty_id ? [log.faculty_id] :
+      (await dbHelper.runQuery('SELECT id FROM faculties WHERE bot_enabled=1')).rows.map(row=>row.id);
+    for (const id of ids) await require('./src/delivery').alert(id,'خطأ حرج في تشغيل البوت');
 
-    if (!log.faculty_id) {
-      console.error('Cannot route error notification: No faculty_id attached to error', log);
-      return;
-    }
-
-    const faculty = await dbHelper.getFacultyById(log.faculty_id);
-    if (!faculty || !faculty.admin_chat_id) {
-      console.error('Cannot route error notification: Faculty not found or has no admin_chat_id', log.faculty_id);
-      return;
-    }
-
-    const botManager = require('./bot-manager');
-    const svc = await botManager.getBotService(faculty.id, 'error-reporter');
-    if (!svc) {
-      console.error('Cannot route error notification: BotService not initialized for faculty', faculty.id);
-      return;
-    }
-
-    const histStr = (ctx.Last_10_Operations || []).map((o, i) => `[${i+1}] ${o.type} - ${o.op}`).join('\n');
-    const stackSnippet = (log.stack_trace || '').substring(0, 300) + '...';
-
-    // Summarize heavy attachments
-    const hasTgUpdate = ctx.Telegram_Update ? 'Yes (See Dashboard)' : 'No';
-    const hasHttpReq = ctx.HTTP_Request ? 'Yes (See Dashboard)' : 'No';
-
-    const msg = `🚨 *Runtime Error*\n\n` +
-      `*Severity:* ${escapeMarkdown(log.severity)}\n` +
-      `*Error:* ${escapeMarkdown(log.error_message)}\n` +
-      `*Occurrences:* ${log.occurrence_count}\n` +
-      `*Session ID:* ${escapeMarkdown(ctx.Session_ID || 'N/A')}\n\n` +
-      `👤 *User*\n` +
-      `User ID: ${escapeMarkdown(ctx.Telegram_User_ID || log.user_telegram_id || '')}\n` +
-      `Chat ID: ${escapeMarkdown(ctx.Telegram_User_ID || log.user_telegram_id || '')}\n` +
-      `Username: ${escapeMarkdown(ctx.Telegram_Username || '')}\n` +
-      `Name: ${escapeMarkdown(ctx.Telegram_Full_Name || '')}\n` +
-      `Faculty: ${escapeMarkdown(ctx.Faculty_Name || faculty.name_en || log.faculty_id)}\n` +
-      `Bot: ${escapeMarkdown(ctx.Bot_Username || log.bot_id || 'Unknown')}\n\n` +
-      `📍 *Location*\n` +
-      `Current Button: ${escapeMarkdown(ctx.Current_Button || 'N/A')}\n` +
-      `Current Menu: ${escapeMarkdown(ctx.Current_Menu || 'N/A')}\n` +
-      `Parent Menu: ${escapeMarkdown(ctx.Parent_Menu || 'N/A')}\n` +
-      `Menu Path: ${escapeMarkdown(ctx.Menu_Path || 'N/A')}\n` +
-      `Last Reply Type: ${escapeMarkdown(ctx.Last_Reply_Type || 'N/A')}\n` +
-      `Last Button Callback: ${escapeMarkdown(ctx.Last_Button_Callback || 'N/A')}\n\n` +
-      `⚙️ *Operation*\n` +
-      `Current Operation: ${escapeMarkdown(ctx.Operation || log.operation)}\n` +
-      `Callback Data: ${escapeMarkdown(ctx.Callback_Data || 'N/A')}\n` +
-      `File Name: ${escapeMarkdown(ctx.File_Name_Sending || 'N/A')}\n` +
-      `File Type: ${escapeMarkdown(ctx.File_Mime_Type || 'N/A')}\n` +
-      `Page Number: ${escapeMarkdown(ctx.File_Page_Number !== 'Unknown' ? String(ctx.File_Page_Number) : 'N/A')}\n\n` +
-      `📦 *Update*\n` +
-      `Update ID: ${escapeMarkdown(ctx.Update_ID || 'N/A')}\n` +
-      `Message ID: ${escapeMarkdown(ctx.Message_ID || 'N/A')}\n` +
-      `Bot Message ID: ${escapeMarkdown(ctx.Bot_Message_ID || 'N/A')}\n` +
-      `Timestamp: ${escapeMarkdown(new Date().toISOString())}\n\n` +
-      `*Server Metrics:*\nNode: ${escapeMarkdown(ctx.Server_Info?.Node_Version)} | RSS: ${escapeMarkdown(ctx.Server_Info?.Memory_RSS)} | DB Idle: ${ctx.Server_Info?.DB_Idle_Clients || 'N/A'}\n\n` +
-      `*Attachments:* TG Update: ${hasTgUpdate} | HTTP: ${hasHttpReq}\n\n` +
-      `*Recent History:*\n\`${escapeMarkdown(histStr.substring(0, 500))}\`\n\n` +
-      `*Stack:*\n\`${escapeMarkdown(stackSnippet)}\``;
-
-    const adminChats = faculty.admin_chat_id.split(',').map(s => s.trim());
-    for (const adminChat of adminChats) {
-      await svc.apiCall('sendMessage', { chat_id: adminChat, text: msg, parse_mode: 'Markdown' });
-    }
-  } catch (e) {
-    console.error('Failed to send Telegram error report', e);
+  } catch {
+    await dbHelper.runQuery('UPDATE runtime_error_logs SET notification_sent=false WHERE id=$1',[logId]).catch(()=>{});
+    console.warn('Error notification postponed');
   }
 }
 
@@ -291,7 +245,7 @@ async function recoverUnsentReports() {
   try {
     const { rows } = await dbHelper.runQuery(`
       SELECT id FROM runtime_error_logs 
-      WHERE notification_sent = false AND faculty_id IS NOT NULL
+      WHERE notification_sent = false AND (faculty_id IS NOT NULL OR severity='CRITICAL')
       AND last_occurrence < NOW() - INTERVAL '1 minute'
     `);
     for (const row of rows) {

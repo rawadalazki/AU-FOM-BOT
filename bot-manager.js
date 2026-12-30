@@ -1,3 +1,5 @@
+const delivery = require('./src/delivery');
+const recentDeletes = new Map();
 const menuLabels = require('./src/menu-labels');
 const https = require('node:https');
 const crypto = require('node:crypto');
@@ -48,7 +50,7 @@ class TelegramBotService {
   }
 
   logError(msg, err, obj = {}) {
-    logger.error({ reqId: this.reqId, facultyId: this.facultyId, err, ...obj }, msg);
+    logger.error({ facultyId: this.facultyId, errorType: err?.name }, msg);
     const { reportRuntimeError, getUserHistory } = require('./error-reporter');
     
     (async () => {
@@ -327,26 +329,11 @@ class TelegramBotService {
       isNewUserRegistration = true;
       monitor.onNewUser(this, message.from);
     } else {
-      console.log(`[LANG] Existing user: id=${user.id}, language=${user.language}`);
+
       await dbHelper.updateUserActivity(this.facultyId, 'telegram', chatId);
     }
 
-    if (isNewUserRegistration && faculty.notify_new_user) {
-      const adminIds = (await dbHelper.getAdminsByFaculty(faculty.id)).filter(a => a.role === 'OWNER' || a.role === 'DEPUTY_ADMIN').map(a => a.chat_id);
-      const notifyText = `👤 <b>مستخدم حديٯ حدخل  البوت</b>\n` +
-                         `الاسم: ${message.from.first_name || 'غير متوفر'}\n` +
-                         `Username: ${message.from.username ? '@' + message.from.username : 'غدر متوفر'}\n` +
-                         `ID: <code>${chatId}</code>`;
-      
-      for (const adminId of adminIds) {
-        await this.apiCall('sendMessage', {
-          chat_id: adminId,
-          text: notifyText,
-          parse_mode: 'HTML'
-        }).catch(() => {});
-      }
-    }
-
+    if (isNewUserRegistration) delivery.count('fresh');
     if ((faculty.bot_enabled === 0 || faculty.bot_maintenance_mode) && !isAdmin) {
       const disabledMsg = user.language === 'ar' 
         ? (faculty.disabled_message_ar || 'عذراً، البوت متوقف حالياً للصيانة والتحديثات.') 
@@ -358,32 +345,12 @@ class TelegramBotService {
       }
 
       const res = await this.apiCall('sendMessage', payload);
-      if (!res.ok) {
+      if (!res.ok && !res.queued) {
         delete payload.parse_mode;
         return this.apiCall('sendMessage', payload);
       }
       return res;
     }
-
-    if (faculty.forward_user_messages && !isAdmin) {
-      const adminIds = (await dbHelper.getAdminsByFaculty(faculty.id)).filter(a => a.role === 'OWNER' || a.role === 'DEPUTY_ADMIN').map(a => a.chat_id);
-      for (const adminId of adminIds) {
-        if (adminId) {
-          const userStr = message.from.username ? `@${message.from.username}` : message.from.first_name;
-          await this.apiCall('sendMessage', { 
-            chat_id: adminId, 
-            text: `📝 <b>رسالة جديدة</b>\n\n👤 المرسل: ${this.escapeHTML(userStr)} (ID: <code>${message.from.id}</code>)`,
-            parse_mode: 'HTML'
-          }).catch(() => {});
-          await this.apiCall('forwardMessage', {
-            chat_id: adminId,
-            from_chat_id: message.chat.id,
-            message_id: message.message_id
-          }).catch(() => {});
-        }
-      }
-    }
-
 
     const adminState = await dbHelper.getAdminState(this.facultyId, chatId);
 
@@ -434,6 +401,7 @@ class TelegramBotService {
     }
 
     if (isBack) {
+      delivery.count('buttons');
       await this.handleBackNavigation(chatId, user);
       return;
     }
@@ -449,9 +417,11 @@ class TelegramBotService {
     const clickedMenu = selected || findButton(menus);
 
     if (clickedMenu) {
+      delivery.count('buttons');
       await this.processMenuClick(chatId, user, clickedMenu, menus);
     } else {
       if (isHome) {
+        delivery.count('buttons');
         await dbHelper.updateBotUserMenu(user.id, null);
         await this.sendMenu(chatId, null, user.language);
         return;
@@ -624,6 +594,7 @@ class TelegramBotService {
 
     let user = await dbHelper.getBotUser(this.facultyId, 'telegram', chatId);
     if (!user) {
+      delivery.count('fresh');
       user = await dbHelper.upsertBotUser(this.facultyId, 'telegram', chatId, callbackQuery.from.username || callbackQuery.from.first_name, null);
     } else {
       await dbHelper.updateUserActivity(this.facultyId, 'telegram', chatId);
@@ -653,26 +624,7 @@ class TelegramBotService {
       });
     } catch(e) {}
 
-    try {
-      const dbHelper = require('./database');
-      const faculty = await dbHelper.getFacultyById(this.facultyId);
-      const adminRole = await dbHelper.getAdminRole(faculty.id, chatId);
-    const isAdmin = !!adminRole;
-      if (faculty && faculty.forward_user_messages && !isAdmin) {
-        const adminIds = (await dbHelper.getAdminsByFaculty(faculty.id)).filter(a => a.role === 'OWNER' || a.role === 'DEPUTY_ADMIN').map(a => a.chat_id);
-        for (const adminId of adminIds) {
-          if (adminId) {
-            const userStr = callbackQuery.from.username ? `@${callbackQuery.from.username}` : callbackQuery.from.first_name;
-            await this.apiCall('sendMessage', { 
-              chat_id: adminId, 
-              text: `👆 <b>نقرة على القائمة المضمنة (إنلاين)</b>\n\n👤 المستخدم: ${this.escapeHTML(userStr)} (ID: ${callbackQuery.from.id})\n🔘 الزر: ${this.escapeHTML(btnText)} (${data})`,
-              parse_mode: 'HTML'
-            });
-          }
-        }
-      }
-    } catch(e) {}
-
+    delivery.count('buttons');
     if (data.startsWith('btn_cmd_')) {
       const cmd = data.replace('btn_cmd_', '');
       const mockMessage = {
@@ -693,7 +645,6 @@ class TelegramBotService {
     if (data.startsWith('lang_')) {
       const lang = data === 'lang_ar' ? 'ar' : 'en';
 
-      let isNewUserRegistration = !user || !user.language;
       user = await dbHelper.upsertBotUser(this.facultyId, 'telegram', chatId, callbackQuery.from.username || callbackQuery.from.first_name, lang);
       user = await dbHelper.getBotUser(this.facultyId, 'telegram', chatId);
       console.log(`[LANG] Language saved: ${user.language}`);
@@ -710,21 +661,6 @@ class TelegramBotService {
           no_file_msg_ar: 'no_file_msg_en'
         });
       }
-      if (isNewUserRegistration && faculty && faculty.notify_new_user) {
-        const adminIds = (await dbHelper.getAdminsByFaculty(faculty.id)).filter(a => a.role === 'OWNER' || a.role === 'DEPUTY_ADMIN').map(a => a.chat_id);
-        const notifyText = `👤 <b>مستخدم جديد دخل البوت</b>\n` +
-                           `الاسم: ${callbackQuery.from.first_name || 'غير متوفر'}\n` +
-                           `Username: ${callbackQuery.from.username ? '@' + callbackQuery.from.username : 'غير متوفر'}\n` +
-                           `ID: <code>${chatId}</code>`;
-        for (const adminId of adminIds) {
-          await this.apiCall('sendMessage', {
-            chat_id: adminId,
-            text: notifyText,
-            parse_mode: 'HTML'
-          }).catch(() => {});
-        }
-      }
-
       // The root menu already includes the welcome message and its optional link.
       await this.sendMenu(chatId, user?.current_menu_id ?? null, lang);
     }
@@ -1253,7 +1189,7 @@ class TelegramBotService {
 
     // --- MANAGING MENUS ---
     const AdminMenuNavigation = require('./admin-menu-navigation');
-    console.log(`[DEBUG bot-manager] text: "${text}", action: "${state.action}", currentMenuId: ${state.currentMenuId}`);
+
     const handledByAdminNav = await AdminMenuNavigation.handleNavigation(this, chatId, text, state, lang);
     if (handledByAdminNav) return;
 
@@ -2394,7 +2330,7 @@ class TelegramBotService {
 
 
 
-    if (!res.ok) {
+    if (!res.ok && !res.queued) {
       if (res.error_code !== 403) {
         this.logError('Failed to send menu', null, { description: res.description, promptText, chat_id: chatId });
         // Fallback without Markdown if the welcome message has bad characters
@@ -2432,8 +2368,25 @@ class TelegramBotService {
   }
 
   async apiCall(method, payload, isRetry = false) {
+    const chat = payload.chat_id;
+    const queueable = chat != null && /^(send|forwardMessage|copyMessage|editMessage)/.test(method);
+    const defer = async seconds => {
+      await delivery.enqueue(this.facultyId,'reply',method,payload,seconds);
+      return {ok:false,queued:true,error_code:429};
+    };
+    const waiting = delivery.remaining(this.facultyId,chat);
+    if (['deleteMessage','forwardMessage'].includes(method) &&
+        (!Number.isSafeInteger(Number(payload.message_id)) || Number(payload.message_id)<=0))
+      return {ok:false,error_code:400,skipped:true};
+    const deletion = method==='deleteMessage' && [this.facultyId,chat,payload.message_id].join(':');
+    if (deletion && recentDeletes.has(deletion)) return {ok:true,result:true,absent:true};
+    if (queueable && waiting && !isRetry) return defer(waiting);
     try {
       const res = await this._rawApiCall(method, payload);
+      if (deletion && res.ok) {
+        recentDeletes.set(deletion,true);
+        if (recentDeletes.size>4096) recentDeletes.delete(recentDeletes.keys().next().value);
+      }
       if (!res.ok) {
         monitor.onTelegramError(this, res);
         if (res.error_code === 403 && payload && payload.chat_id) {
@@ -2441,14 +2394,15 @@ class TelegramBotService {
           await dbHelper.blockBotUser(this.facultyId, 'telegram', payload.chat_id.toString());
           monitor.onUserBlocked(this, { chat_id: payload.chat_id });
         }
-        const shouldRetry = res.error_code === 429 || [500, 502, 503, 504].includes(res.error_code);
-        if (shouldRetry && !isRetry) {
-          if (res.error_code === 429) {
-            const seconds = Number(res.parameters?.retry_after) || 1;
-            await new Promise(resolve => setTimeout(resolve, seconds * 1000));
-          }
-          this.logInfo(`Automatic recovery: Retrying ${method} due to ${res.error_code} ${res.description}`);
-          return this.apiCall(method, payload, true);
+        if (res.error_code === 429 && chat != null) {
+          const seconds = Math.max(1,Number(res.parameters?.retry_after)||1);
+          delivery.pause(this.facultyId,chat,seconds);
+          if (seconds>=30) void delivery.alert(this.facultyId,'تقييد إرسال تيليغرام لمدة طويلة').catch(()=>{});
+          if (queueable && !(isRetry && payload.text==='⏳ جارٍ تجهيز القائمة…')) return defer(seconds);
+        }
+        if ([500,502,503,504].includes(res.error_code) && !isRetry) {
+          await new Promise(resolve=>setTimeout(resolve,250+Math.random()*300));
+          return this.apiCall(method,payload,true);
         }
       } else {
         if (res.result && res.result.message_id && payload && payload.chat_id) {
@@ -2461,7 +2415,7 @@ class TelegramBotService {
       return res;
     } catch (e) {
       if (!isRetry) {
-        this.logInfo(`Automatic recovery: Retrying ${method} due to exception ${e.message}`);
+        await new Promise(resolve=>setTimeout(resolve,250+Math.random()*300));
         return await this.apiCall(method, payload, true);
       }
       throw e;
@@ -2513,6 +2467,10 @@ class TelegramBotService {
   }
 
   _rawApiCall(method, payload) {
+    if (payload.reply_markup === null) {
+      payload = {...payload};
+      delete payload.reply_markup;
+    }
     this._extractCustomEmojiEntities(payload);
     return new Promise((resolve, reject) => {
       const data = JSON.stringify(payload);
@@ -2525,14 +2483,20 @@ class TelegramBotService {
         timeout: 5000
       }, (res) => {
         let body = '';
+        res.on('error',reject);
+        res.on('aborted',()=>reject(new Error('Telegram response interrupted')));
         res.on('data', c => body += c);
         res.on('end', () => {
           try { 
             const parsed = JSON.parse(body);
             if (!parsed.ok) {
-              console.error(`[TELEGRAM API ERROR] Method: ${method}, Payload: ${data}, Response: ${body}`);
-            } else {
-              console.log(`[TELEGRAM SUCCESS] Method: ${method}, ChatId: ${payload.chat_id || 'N/A'}`);
+              const gone = parsed.error_code===400 && ['deleteMessage','forwardMessage'].includes(method)
+                && /not found|MESSAGE_ID_INVALID/i.test(parsed.description || '');
+              if (gone && method==='deleteMessage') return resolve({ok:true,result:true,absent:true});
+              delivery.count('errors');
+              if (!gone) console.warn('[Telegram] API failure',method,parsed.error_code);
+            } else if (['sendDocument','sendPhoto','sendAudio','sendVideo','sendVoice','sendAnimation'].includes(method)) {
+              delivery.count('files');
             }
             resolve(parsed); 
           } catch(e) { reject(e); }
@@ -2543,7 +2507,8 @@ class TelegramBotService {
         reject(new Error('Telegram API request timed out'));
       });
       req.on('error', (err) => {
-        console.error(`[TELEGRAM HTTP ERROR] Method: ${method}, Error: ${err.message}`);
+        delivery.count('errors');
+        console.warn('[Telegram] network failure',method,err.code || 'network');
         reject(err);
       });
       req.write(data);
@@ -2578,7 +2543,7 @@ class TelegramBotService {
 
        try {
          const res = await this.apiCall('sendMessage', payload);
-         if (res.ok) return res;
+         if (res.ok || res.queued) return res;
          throw new Error(`Text delivery failed: ${res.description}`);
        } catch (e) {
          this.logError('sendTelegramFile text/link failed', e, { chat_id: chatId });
@@ -2610,7 +2575,7 @@ class TelegramBotService {
 
     try {
       const res = await this.apiCall(method, payload);
-      if (res.ok) return res;
+      if (res.ok || res.queued) return res;
 
       // If a specific method failed, fall back to sendDocument
       if (method !== 'sendDocument') {
@@ -2619,7 +2584,7 @@ class TelegramBotService {
         if (caption) fbPayload.caption = caption;
         if (replyMarkup) fbPayload.reply_markup = replyMarkup;
         const fbRes = await this.apiCall('sendDocument', fbPayload);
-        if (fbRes.ok) return fbRes;
+        if (fbRes.ok || fbRes.queued) return fbRes;
       }
 
       // Notify admin about the failure
@@ -2633,7 +2598,7 @@ class TelegramBotService {
           if (caption) fbPayload.caption = caption;
           if (replyMarkup) fbPayload.reply_markup = replyMarkup;
           const fbRes = await this.apiCall('sendDocument', fbPayload);
-          if (fbRes.ok) return fbRes;
+          if (fbRes.ok || fbRes.queued) return fbRes;
         } catch (_) { /* fallback also failed */ }
       }
       this.logError('sendTelegramFile failed', e, { telegramFileId, method, chat_id: chatId });

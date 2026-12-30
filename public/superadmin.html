@@ -31,6 +31,13 @@
 </nav>
 
 <div class="container">
+  <section class="card mb-3" aria-label="Telegram delivery">
+    <div class="card-body d-flex align-items-center flex-wrap gap-3">
+      <strong>Telegram · Last 15 min</strong>
+      <span id="deliveryStats" role="status">Loading…</span>
+      <button id="refreshDelivery" type="button" class="btn btn-sm btn-outline-primary ms-auto">Refresh</button>
+    </div>
+  </section>
   <ul class="nav nav-tabs mb-4" id="superadminTabs" role="tablist">
     <li class="nav-item" role="presentation">
       <button class="nav-link active" id="admins-tab" data-bs-toggle="tab" data-bs-target="#admins-pane" type="button" role="tab">Admin Management</button>

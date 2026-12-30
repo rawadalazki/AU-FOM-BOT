@@ -189,6 +189,48 @@ test('local integration', async t => {
     return data;
   };
   const id = await db.createFaculty('Test','اختبار','test');
+  await t.test('delivery isolation, monitoring pause, reports and delayed retries', async sub => {
+    const d = require('./src/delivery');
+    const faculty = await db.createFaculty('Queue','اختبار','queue-test');
+    const sql = (s,a=[])=>db.runQuery(s,[faculty,...a]);
+    await sql("INSERT INTO admins(faculty_id,chat_id,role) VALUES($1,'501','OWNER')");
+    await db.runQuery("DELETE FROM system_settings WHERE key='pause_live_monitor_v1'");
+    await sql('UPDATE faculties SET monitoring_enabled=true,forward_user_messages=true WHERE id=$1');
+    await d.init();
+    const flags=async()=> (await sql('SELECT monitoring_enabled,forward_user_messages FROM faculties WHERE id=$1')).rows[0];
+    assert.deepEqual(await flags(),{monitoring_enabled:false,forward_user_messages:false});
+    await sql('UPDATE faculties SET monitoring_enabled=true WHERE id=$1');
+    await d.init();
+    assert.equal((await flags()).monitoring_enabled,true);
+    await sql('UPDATE faculties SET monitoring_enabled=false WHERE id=$1');
+    const calls=[];
+    sub.mock.method(bot,'getBotService',async()=>({_rawApiCall:async(method,body)=>{
+      calls.push(body);
+      return body.chat_id==='999' ? {ok:false,error_code:429,parameters:{retry_after:1603}} : {ok:true};
+    }}));
+    await d.enqueue(faculty,'reply','sendMessage',{chat_id:'999',text:'retry'});
+    await d.enqueue(faculty,'reply','sendMessage',{chat_id:'888',text:'student'});
+    await d.pump();
+    assert.ok(calls.some(c=>c.text==='student'));
+    assert.ok(d.remaining(faculty,'999')>1500);
+    assert.equal(d.remaining(faculty,'888'),0);
+    await d.alert(faculty,'critical-test');
+    await d.alert(faculty,'critical-test');
+    await d.pump();
+    assert.equal(calls.filter(c=>c.text.includes('critical-test')).length,1);
+    await sql(`INSERT INTO bot_activity(faculty_id,update_id,finished,stats)
+      VALUES($1,1,now()-interval '16 minutes','{"user":"private","buttons":2,"ms":100,"files":1}')`);
+    await d.report();
+    await d.report();
+    await d.pump();
+    const summaries=calls.filter(c=>c.text.includes('نشاط البوت'));
+    assert.equal(summaries.length,1);
+    assert.equal(summaries[0].chat_id,'501');
+    assert.ok(!summaries[0].text.includes('private'));
+    assert.match(summaries[0].text,/الأزرار: 2/);
+    assert.ok(Number((await d.snapshot()).postponed)>=1);
+    await sql('DELETE FROM faculties WHERE id=$1');
+  });
   const parent = await db.createMenu(id,null,'Root','جذر','submenu');
   let child;
   await t.test('nested menus via HTTP', async () => {
@@ -234,16 +276,28 @@ test('local integration', async t => {
     assert.equal((await db.getMenuFiles(item.id)).length,2);
     assert.equal((await db.getAdminsByFaculty(copy.id))[0].chat_id,'42');
   });
-  await t.test('Telegram rate-limit retry respects retry_after', async () => {
+  await t.test('Telegram rate-limit retry respects retry_after', async sub => {
     const fac = await db.getFacultyBySlug('copy');
     const service = await bot.getBotService(fac.id);
     let calls=0;
     service._rawApiCall = async () => ++calls===1
       ? {ok:false,error_code:429,parameters:{retry_after:1}} : {ok:true};
+    const d = require('./src/delivery');
+    sub.mock.method(bot,'getBotService',async()=>service);
     const start = performance.now();
-    assert.ok((await service.apiCall('sendMessage',{chat_id:42})).ok);
+    const res = await service.apiCall('sendMessage',{chat_id:42});
+    assert.equal(res.queued,true);
+    assert.equal(calls,1);
+    assert.equal((await service.apiCall('sendMessage',{chat_id:43})).ok,true);
     assert.equal(calls,2);
+    await d.pump();
+    assert.equal(calls,2);
+    await new Promise(resolve=>setTimeout(resolve,1050));
+    await d.pump();
+    assert.equal(calls,3);
     assert.ok(performance.now()-start >= 990);
+    const metrics = await (await fetch(url+'/metrics')).text();
+    assert.match(metrics,/fombot_outbox_pending 0/);
   });
   await t.test('live activity toggles in both locales', async () => {
     const fac = await db.getFacultyBySlug('copy');

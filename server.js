@@ -17,7 +17,7 @@ const bcrypt = require('bcryptjs');
 const { reportRuntimeError, recoverUnsentReports, flushPendingNotifications, initReporterDB } = require('./error-reporter');
 
 if (require.main === module) process.on('uncaughtException', async (err) => {
-  console.error('UNCAUGHT EXCEPTION:', err);
+  console.error('UNCAUGHT EXCEPTION');
   try {
     const isFatal = true; // All uncaught exceptions are fatal by default in Node
     await reportRuntimeError({
@@ -30,6 +30,7 @@ if (require.main === module) process.on('uncaughtException', async (err) => {
       Operation: 'Unhandled Application Crash'
     });
     await flushPendingNotifications();
+    await require('./src/delivery').stop();
   } catch(e) {
     console.error('Failed to report uncaught exception:', e);
   }
@@ -37,7 +38,7 @@ if (require.main === module) process.on('uncaughtException', async (err) => {
 });
 
 if (require.main === module) process.on('unhandledRejection', async (reason, promise) => {
-  console.error('UNHANDLED REJECTION:', reason);
+  console.error('UNHANDLED REJECTION');
   try {
     await reportRuntimeError({
       Severity: 'CRITICAL',
@@ -225,9 +226,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (method === 'GET' && pathname === '/metrics') {
-    // Placeholder for Prometheus metrics
-    res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('# HELP fombot_requests_total Total number of HTTP requests\n# TYPE fombot_requests_total counter\nfombot_requests_total 0\n');
+    const m = await require('./src/delivery').snapshot();
+    res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4' });
+    res.end('fombot_inbox_pending '+m.pending+'\nfombot_outbox_pending '+m.postponed+
+      '\nfombot_processing_ms_15m '+m.latency+'\nfombot_active_users_15m '+m.users+'\nfombot_errors_15m '+m.errors+'\n');
     return;
   }
 
@@ -1568,6 +1570,7 @@ async function gracefulShutdown(signal) {
 
     // 2. Close PostgreSQL connections
     await inbox.stop();
+    await require('./src/delivery').stop();
     await flushPendingNotifications();
     if (signal === 'SIGTERM' && process.env.RENDER_SERVICE_ID &&
         Date.now() - lastTraffic >= 890000) {
@@ -1622,6 +1625,7 @@ async function main() {
     await backup.startScheduler();
     
     inbox.start();
+    require('./src/delivery').start();
     void recoverUnsentReports();
     
     // 5. Start HTTP server
