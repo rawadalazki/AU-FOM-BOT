@@ -83,6 +83,10 @@ async function alert(faculty,reason) {
 async function snapshot() {
   const {rows} = await run(`SELECT
     (SELECT count(*) FROM telegram_inbox WHERE payload IS NOT NULL) AS pending,
+    (SELECT count(*) FROM telegram_inbox WHERE payload IS NOT NULL AND lease_id IS NOT NULL) AS leased,
+    (SELECT count(*) FROM telegram_inbox WHERE payload IS NOT NULL AND lease_id IS NULL AND attempts>=10) AS exhausted,
+    (SELECT count(*) FROM telegram_inbox WHERE payload IS NOT NULL AND lease_id IS NULL AND attempts BETWEEN 1 AND 9) AS retrying,
+    (SELECT count(*) FROM bot_outbox WHERE kind<>'done' AND due>now()) AS deferred,
     (SELECT count(*) FROM bot_outbox WHERE kind<>'done') AS postponed,
     count(distinct stats->>'user') AS users,coalesce(sum((stats->>'errors')::int),0) AS errors,
     coalesce(round(avg((stats->>'ms')::numeric)),0) AS latency
@@ -154,11 +158,13 @@ async function deliver(row) {
 
   if (result.error_code===429) {
     const delay = Math.max(1,Number(result.parameters?.retry_after)||1);
+    console.warn('[delivery] rate limited',kind,'seconds',delay);
     pause(id,chat,delay);
     return retry(row,delay);
   }
   if (!result.ok && result.error_code>=500 && row.attempts<5) return retry(row,2**row.attempts);
-  if (result.ok && ['summary','critical'].includes(kind)) console.info('[delivery] delivered',kind);
+  if (result.ok && ['summary','critical'].includes(kind)) console.info('[delivery] delivered',kind,'faculty',id);
+  if (!result.ok) console.warn('[delivery] final failure',kind,result.error_code);
   if (!result.ok && result.error_code>=500 && kind!=='critical')
     void alert(id,'تعذر تسليم رسالة بعد عدة محاولات').catch(warn);
   return finish(row);

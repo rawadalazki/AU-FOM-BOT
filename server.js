@@ -229,7 +229,9 @@ const server = http.createServer(async (req, res) => {
     const m = await require('./src/delivery').snapshot();
     res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4' });
     res.end('fombot_inbox_pending '+m.pending+'\nfombot_outbox_pending '+m.postponed+
-      '\nfombot_processing_ms_15m '+m.latency+'\nfombot_active_users_15m '+m.users+'\nfombot_errors_15m '+m.errors+'\n');
+      '\nfombot_processing_ms_15m '+m.latency+'\nfombot_active_users_15m '+m.users+'\nfombot_errors_15m '+m.errors+
+      '\nfombot_inbox_leased '+m.leased+'\nfombot_inbox_retrying '+m.retrying+'\nfombot_inbox_exhausted '+m.exhausted+
+      '\nfombot_outbox_deferred '+m.deferred+'\n');
     return;
   }
 

@@ -229,6 +229,19 @@ test('local integration', async t => {
     assert.ok(!summaries[0].text.includes('private'));
     assert.match(summaries[0].text,/الأزرار: 2/);
     assert.ok(Number((await d.snapshot()).postponed)>=1);
+    assert.ok(Number((await d.snapshot()).deferred)>=1);
+    await sql("INSERT INTO telegram_inbox(faculty_id,update_id,payload,attempts) VALUES($1,1,'{}',10),($1,2,'{}',2)");
+    const metrics = await d.snapshot();
+    assert.equal(Number(metrics.exhausted),1);
+    assert.equal(Number(metrics.retrying),1);
+    await require('./error-reporter').reportRuntimeError({Faculty_ID:faculty,Severity:'CRITICAL',
+      Error_Type:'TestFailure',Telegram_User_ID:'private',Message_Text:'secret-message',
+      Telegram_Update:{text:'secret-message'},Error_Message:'secret-message'});
+    const logs=await sql("SELECT * FROM runtime_error_logs WHERE faculty_id=$1");
+    assert.ok(logs.rows.length);
+    assert.doesNotMatch(JSON.stringify(logs.rows),/secret-message|private/);
+    await d.pump();
+    assert.ok(calls.some(c=>c.text.includes('خطأ حرج')));
     await sql('DELETE FROM faculties WHERE id=$1');
   });
   const parent = await db.createMenu(id,null,'Root','جذر','submenu');

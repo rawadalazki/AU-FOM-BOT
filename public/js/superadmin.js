@@ -35,7 +35,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!response.ok) throw Error();
       const values = Object.fromEntries((await response.text()).trim().split('\n').map(line=>line.split(' ')));
       stats.textContent = 'Pending now: '+values.fombot_inbox_pending+
+        ' · Processing: '+values.fombot_inbox_leased+
+        ' · Retrying: '+values.fombot_inbox_retrying+
+        ' · Exhausted: '+values.fombot_inbox_exhausted+
         ' · Outgoing now: '+values.fombot_outbox_pending+
+        ' · Deferred: '+values.fombot_outbox_deferred+
         ' · Avg. processing: '+values.fombot_processing_ms_15m+' ms'+
         ' · Active users: '+values.fombot_active_users_15m+
         ' · Errors: '+values.fombot_errors_15m;
